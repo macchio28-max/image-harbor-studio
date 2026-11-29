@@ -16,3 +16,4 @@
 - [x] Verify dialog selection/reset (5 tests and browser simulation), generated Java compilation against Android 35 APIs, and native duplicate naming.
 - [ ] Verify real persisted SAF grants and camera transfers on installed APK — requires Android device/microSD, unavailable here.
 - [x] APK live bridge: URL remoto image-harbor-studio, aggiornamento a caldo all avvio/ripresa e da interfaccia
+- [x] Add “Cambia cartella” in Android camera import using the existing persistent native picker; verified with 16 tests and tablet/phone browser simulation; thumbnail and MediaStore fixes retained for the next automated APK.

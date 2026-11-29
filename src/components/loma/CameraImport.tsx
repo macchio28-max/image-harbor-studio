@@ -33,6 +33,8 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [status, setStatus] = useState<Status>({ state: "idle", error: "", source: "", done: 0, total: 0, count: 0 });
   const [dest, setDest] = useState("");
+  const [folderError, setFolderError] = useState("");
+  const [receiverRunning, setReceiverRunning] = useState(false);
   const [onlySel, setOnlySel] = useState(false);
   const loaded = useRef(0);
   const touched = useRef(false);
@@ -51,12 +53,22 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
   useEffect(() => {
     if (!native) return;
     try { bridge.camClose?.(); setDest(bridge.camDest?.() || ""); } catch { /* ignore */ }
+    const win = window as typeof window & { __lomaOnFolderPicked?: (display: string, error?: string) => void };
+    const previous = win.__lomaOnFolderPicked;
+    const onPicked = (display: string, error?: string) => {
+      setFolderError(error || "");
+      if (!error && display) setDest(display);
+    };
+    win.__lomaOnFolderPicked = onPicked;
     let stop = false;
     const tick = async () => {
       if (stop) return;
       try {
         const s = JSON.parse(bridge.camStatus()) as Status;
         setStatus(s);
+        if (bridge.ftpStatus) setReceiverRunning(!!JSON.parse(bridge.ftpStatus()).running);
+        const currentDest = bridge.camDest?.();
+        if (currentDest) setDest(currentDest);
         if (s.count > loaded.current) {
           const raw = JSON.parse(bridge.camItems(loaded.current)) as { i: number; name: string; size: number; locked: boolean; thumb?: string; head?: string }[];
           loaded.current += raw.length;
@@ -74,7 +86,13 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
       if (!stop) setTimeout(tick, 400);
     };
     tick();
-    return () => { stop = true; };
+    return () => {
+      stop = true;
+      if (win.__lomaOnFolderPicked === onPicked) {
+        if (previous) win.__lomaOnFolderPicked = previous;
+        else delete win.__lomaOnFolderPicked;
+      }
+    };
   }, [native]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const scanUsb = () => {
@@ -85,6 +103,11 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
   const pickCard = () => {
     if (native) { reset(); bridge.cardPick(); return; }
     dirInput.current?.click();
+  };
+  const changeFolder = () => {
+    setFolderError("");
+    try { bridge.pickFolder(); }
+    catch { setFolderError("Impossibile aprire la scelta della cartella. Riprova."); }
   };
 
   // Web/desktop: folder of the card through the browser picker; locks via read-only attribute on desktop.
@@ -167,7 +190,12 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
               {busy && <span className="flex items-center gap-1 text-primary"><Loader2 className="h-3 w-3 animate-spin" />
                 {status.state === "permission" ? "Consenti l'accesso alla fotocamera nella finestra di Android…" : status.state === "importing" ? `Importazione ${status.done}/${status.total}…` : `Lettura ${status.done}${status.total ? "/" + status.total : ""}…`}</span>}
               {status.error && <span className="text-destructive">{status.error}</span>}
-              {native && dest && <span className="ml-auto flex items-center gap-1"><FolderOpen className="h-3 w-3" />Destinazione: {dest}</span>}
+              {native && <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
+                <span className="flex min-w-0 items-start gap-1"><FolderOpen className="h-3 w-3 shrink-0" /><span className="break-words">Destinazione: <span aria-label="Cartella di destinazione">{dest || "—"}</span></span></span>
+                <Button size="sm" variant="secondary" onClick={changeFolder} disabled={busy || receiverRunning || !bridge.pickFolder} title={receiverRunning ? "Ferma il ricevitore FTP per cambiare cartella" : undefined}><FolderOpen className="mr-1 h-4 w-4" />Cambia cartella</Button>
+                {receiverRunning && <span>Ferma il ricevitore FTP per cambiare cartella.</span>}
+              </div>}
+              {folderError && <span role="alert" className="text-destructive">{folderError}</span>}
             </div>
             <div className="min-h-[200px] flex-1 overflow-y-auto p-3">
             <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(140px, 1fr))", gridAutoRows: "142px" }}>
