@@ -36,6 +36,7 @@ import { Button } from "@/components/ui/button";
 import { MailChoice, WEBMAIL_PRESETS, serviceOf, type MailAccount } from "./MailChoice";
 import { CloudHub } from "./CloudHub";
 import { FtpDialog } from "./FtpDialog";
+import { CameraImport, camMeta } from "./CameraImport";
 import { convertFile } from "./convert";
 import { stripBlob } from "./sanitize";
 import { ContactSheet } from "./ContactSheet";
@@ -96,6 +97,7 @@ export function LomaViewer() {
   const [mailAsk, setMailAsk] = useState(false);
   const [cloudHub, setCloudHub] = useState<null | "upload" | "import">(null);
   const [ftpOpen, setFtpOpen] = useState(false);
+  const [camOpen, setCamOpen] = useState(false);
   const [ftpRunning, setFtpRunning] = useState(false);
   const [hist, setHist] = useState<Uint32Array[] | null>(null);
   const preview = useRef<HTMLCanvasElement>(null);
@@ -631,10 +633,10 @@ export function LomaViewer() {
     const receive = async (raw: unknown) => {
       try {
         if (!raw) return;
-        const list = (typeof raw === "string" ? JSON.parse(raw) : raw) as { id?: string; name: string; type?: string; size?: number; data?: string; ftp?: boolean }[] | null;
+        const list = (typeof raw === "string" ? JSON.parse(raw) : raw) as { id?: string; name: string; type?: string; size?: number; data?: string; ftp?: boolean; cam?: boolean; orig?: string; locked?: boolean }[] | null;
         if (!Array.isArray(list) || list.length === 0) return;
         console.info("[LomaAndroid] ricevuti", list.length, "file", list.map((f) => f.name));
-        const viaFtp = list.some((f) => f.ftp);
+        const viaFtp = list.some((f) => f.ftp || f.cam);
         const tid = sonnerToast.loading(viaFtp ? "Ricezione foto FTP..." : list.length === 1 ? "Caricamento immagine da Galleria..." : `Caricamento ${list.length} immagini...`);
         const b64 = (s: string) => {
           const bin = atob(s);
@@ -656,7 +658,9 @@ export function LomaViewer() {
               parts.push(b64(chunk));
               if (parts.length % 8 === 0) await new Promise((r) => setTimeout(r, 0));
             }
-            files.push(new File(parts as BlobPart[], f.name || "condivisa.jpg", { type: f.type || "" }));
+            const nf = new File(parts as BlobPart[], f.name || "condivisa.jpg", { type: f.type || "" });
+            if (f.cam) { const m = camMeta().get(f.orig || f.name); (nf as any).lomaLocked = !!(f.locked || m?.locked); (nf as any).lomaRating = m?.rating ?? 0; }
+            files.push(nf);
             try { bridge.releaseFile?.(f.id); } catch { /* ignore */ }
           } catch (e) { console.warn("shared file read failed", e); }
         }
@@ -1750,6 +1754,7 @@ export function LomaViewer() {
         <Group last>
           {touch ? (
             <>
+            <Tool icon={<Camera className="text-primary" />} label="Importa" tip="Importa da fotocamera USB o scheda SD: solo lucchettate, con stelle o tutte" onClick={() => setCamOpen(true)} />
             <Tool icon={<Server className={ftpRunning ? "animate-pulse text-primary" : "text-primary"} />} label="FTP" tip="FTP: ricevi dalla fotocamera, importa e carica" onClick={() => setFtpOpen(true)} />
             <Tool icon={<Cloud className="text-primary" />} label="Hub" tip="Cloud Hub" onClick={() => setCloudHub("upload")} />
             <Tool icon={<B.DriveIcon />} label="Drive" onClick={() => openAI("Google Drive", "https://drive.google.com/", "com.google.android.apps.docs")} />
@@ -1760,6 +1765,7 @@ export function LomaViewer() {
             </>
           ) : (
             <>
+            <Tool icon={<Camera className="text-primary" />} label="Importa" tip="Importa da fotocamera USB o scheda SD: solo lucchettate, con stelle o tutte" onClick={() => setCamOpen(true)} />
             <Tool icon={<Server className={ftpRunning ? "animate-pulse text-primary" : "text-primary"} />} label="FTP" tip="FTP: ricevi dalla fotocamera, importa e carica" onClick={() => setFtpOpen(true)} />
             <Tool icon={<Cloud className="text-primary" />} label="Hub" tip="Cloud Hub: carica / importa nelle cartelle Drive" onClick={() => setCloudHub("upload")} />
             <Tool icon={<B.DriveIcon />} label="Drive" tip="Copia rapida nella cartella Drive del computer" onClick={() => uploadCloud("Google Drive", "https://drive.google.com/drive/my-drive")} />
@@ -1930,6 +1936,7 @@ export function LomaViewer() {
       {printSrc && <PrintDialog src={printSrc} onClose={() => { URL.revokeObjectURL(printSrc); setPrintSrc(null); }} />}
       {topazOpen && <TopazSettings onClose={() => setTopazOpen(false)} />}
       {mailAsk && <MailChoice onClose={() => setMailAsk(false)} onPick={(a) => { setMailAsk(false); mail(a); }} />}
+      {camOpen && <CameraImport onClose={() => setCamOpen(false)} onImportFiles={(fs) => { const dt = new DataTransfer(); fs.forEach((f) => dt.items.add(f)); importRef.current(dt.files); }} />}
       {ftpOpen && (
         <FtpDialog onClose={() => setFtpOpen(false)} running={ftpRunning} setRunning={setFtpRunning}
           onReceived={(fs) => appendRef.current(fs)}

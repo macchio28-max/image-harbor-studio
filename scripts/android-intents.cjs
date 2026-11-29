@@ -16,6 +16,7 @@ const perms = [
   '<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
   '<uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />',
   '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
+  '<uses-feature android:name="android.hardware.usb.host" android:required="false" />',
 ];
 for (const p of perms) {
   const name = p.match(/name="([^"]+)"/)[1];

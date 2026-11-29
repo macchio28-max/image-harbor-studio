@@ -85,6 +85,15 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == CARD_REQUEST) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) { camSet("idle", ""); return; }
+            Uri card = data.getData();
+            try { getContentResolver().takePersistableUriPermission(card, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
+            ftpPrefs().edit().putString(CARD_TREE, card.toString()).apply();
+            camSet("scanning", "");
+            new Thread(() -> camScanCard(card)).start();
+            return;
+        }
         if (requestCode != FTP_FOLDER_REQUEST || resultCode != RESULT_OK || data == null || data.getData() == null) return;
         Uri tree = data.getData();
         try {
@@ -465,6 +474,63 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public String camScan() {
+            android.hardware.usb.UsbDevice d = camFind();
+            if (d == null) return "none";
+            runOnUiThread(() -> camStartUsb(d));
+            return "usb";
+        }
+
+        @JavascriptInterface
+        public void cardPick() {
+            runOnUiThread(() -> {
+                try {
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                    String saved = ftpPrefs().getString(CARD_TREE, "");
+                    if (android.os.Build.VERSION.SDK_INT >= 26 && !saved.isEmpty()) intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse(saved));
+                    startActivityForResult(intent, CARD_REQUEST);
+                } catch (Exception e) { camSet("error", "Impossibile aprire il selettore: " + e.getMessage()); }
+            });
+        }
+
+        @JavascriptInterface
+        public String camStatus() {
+            try {
+                JSONObject o = new JSONObject();
+                int n; synchronized (camItems) { n = camItems.size(); }
+                o.put("state", camState); o.put("error", camError); o.put("source", camSource);
+                o.put("done", camDone); o.put("total", camTotal); o.put("count", n);
+                return o.toString();
+            } catch (Exception e) { return "{}"; }
+        }
+
+        @JavascriptInterface
+        public String camItems(int from) {
+            JSONArray out = new JSONArray();
+            synchronized (camItems) { for (int i = Math.max(0, from); i < camItems.size() && out.length() < 40; i++) out.put(camItems.get(i)); }
+            return out.toString();
+        }
+
+        @JavascriptInterface
+        public void camImport(String csv) {
+            String[] p = csv == null ? new String[0] : csv.split(",");
+            int[] idx = new int[p.length]; int n = 0;
+            for (String s : p) try { idx[n++] = Integer.parseInt(s.trim()); } catch (Exception ignored) {}
+            int[] fin = java.util.Arrays.copyOf(idx, n);
+            new Thread(() -> camImportNow(fin)).start();
+        }
+
+        @JavascriptInterface
+        public String camDest() { return ftpDisplayDir(); }
+
+        @JavascriptInterface
+        public void camClose() {
+            if (camState.equals("scanning") || camState.equals("importing") || camState.equals("permission")) return;
+            camSet("idle", ""); camReset("");
+        }
+
+        @JavascriptInterface
         public void pickFolder() {
             runOnUiThread(() -> {
                 try {
@@ -787,6 +853,192 @@ public class MainActivity extends BridgeActivity {
             synchronized (readyFiles) { readyFiles.add(o); }
             pushToJs();
         } catch (Exception e) { Log.e(TAG, "FTP consegna", e); }
+    }
+
+    // ---------------- Selective import: camera via USB (PTP, android.mtp) or memory card (SAF) ----------------
+    private static final int CARD_REQUEST = 4702;
+    private static final String CAM_PERM = "com.loma.viewer.USB_PERMISSION";
+    private static final String CARD_TREE = "loma_card_tree_uri";
+    private static final java.util.regex.Pattern CAM_IMG = java.util.regex.Pattern.compile("(?i).+\\\\.(jpe?g|png|heic|heif|tiff?|cr2|cr3|nef|nrw|arw|dng|orf|rw2|raf|pef|srw)$");
+    private final List<JSONObject> camItems = new ArrayList<>();
+    private final List<Object> camRefs = new ArrayList<>(); // Integer (PTP handle) or Uri (card document)
+    private volatile String camState = "idle", camError = "", camSource = "";
+    private volatile int camDone = 0, camTotal = 0;
+    private volatile android.mtp.MtpDevice camMtp;
+
+    private void camSet(String s, String e) { camState = s; camError = e == null ? "" : e; }
+    private void camReset(String source) {
+        synchronized (camItems) { camItems.clear(); camRefs.clear(); }
+        camDone = 0; camTotal = 0; camSource = source;
+    }
+    private void camCloseMtp() { try { if (camMtp != null) camMtp.close(); } catch (Exception ignored) {} camMtp = null; }
+    private void camAdd(JSONObject o, Object ref) {
+        synchronized (camItems) { try { o.put("i", camItems.size()); } catch (Exception ignored) {} camItems.add(o); camRefs.add(ref); }
+    }
+
+    private android.hardware.usb.UsbDevice camFind() {
+        android.hardware.usb.UsbManager um = (android.hardware.usb.UsbManager) getSystemService(USB_SERVICE);
+        if (um == null) return null;
+        for (android.hardware.usb.UsbDevice d : um.getDeviceList().values())
+            for (int i = 0; i < d.getInterfaceCount(); i++) if (d.getInterface(i).getInterfaceClass() == 6) return d;
+        return null;
+    }
+
+    private void camStartUsb(android.hardware.usb.UsbDevice d) {
+        android.hardware.usb.UsbManager um = (android.hardware.usb.UsbManager) getSystemService(USB_SERVICE);
+        camReset(d.getProductName() != null ? d.getProductName() : "Fotocamera USB");
+        if (um.hasPermission(d)) { camSet("scanning", ""); new Thread(() -> camScanUsb(d)).start(); return; }
+        camSet("permission", "");
+        android.content.BroadcastReceiver r = new android.content.BroadcastReceiver() {
+            @Override public void onReceive(android.content.Context c, Intent i) {
+                try { unregisterReceiver(this); } catch (Exception ignored) {}
+                if (i.getBooleanExtra(android.hardware.usb.UsbManager.EXTRA_PERMISSION_GRANTED, false)) { camSet("scanning", ""); new Thread(() -> camScanUsb(d)).start(); }
+                else camSet("error", "Accesso alla fotocamera negato: riprova e tocca Consenti");
+            }
+        };
+        android.content.IntentFilter f = new android.content.IntentFilter(CAM_PERM);
+        if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(r, f, android.content.Context.RECEIVER_NOT_EXPORTED); else registerReceiver(r, f);
+        Intent pi = new Intent(CAM_PERM).setPackage(getPackageName());
+        int fl = android.os.Build.VERSION.SDK_INT >= 31 ? android.app.PendingIntent.FLAG_MUTABLE : 0;
+        um.requestPermission(d, android.app.PendingIntent.getBroadcast(this, 0, pi, fl));
+    }
+
+    private void camScanUsb(android.hardware.usb.UsbDevice d) {
+        try {
+            camCloseMtp();
+            android.hardware.usb.UsbManager um = (android.hardware.usb.UsbManager) getSystemService(USB_SERVICE);
+            android.hardware.usb.UsbDeviceConnection conn = um.openDevice(d);
+            if (conn == null) throw new java.io.IOException("Impossibile aprire la fotocamera USB");
+            android.mtp.MtpDevice m = new android.mtp.MtpDevice(d);
+            if (!m.open(conn)) { conn.close(); throw new java.io.IOException("Fotocamera occupata da un'altra app (es. Camera Connect o File): chiudila e riprova"); }
+            camMtp = m;
+            android.mtp.MtpDeviceInfo info = m.getDeviceInfo();
+            if (info != null) camSource = (info.getManufacturer() + " " + info.getModel()).trim();
+            java.util.ArrayDeque<int[]> q = new java.util.ArrayDeque<>(); // {storage, parent}
+            java.util.HashSet<Integer> seen = new java.util.HashSet<>();
+            int[] st = m.getStorageIds();
+            if (st != null) for (int s : st) q.add(new int[] { s, 0 });
+            while (!q.isEmpty()) {
+                int[] cur = q.poll();
+                int[] hs = m.getObjectHandles(cur[0], 0, cur[1]);
+                if (hs == null) continue;
+                camTotal += hs.length;
+                for (int h : hs) {
+                    if (!seen.add(h)) { camDone++; continue; }
+                    android.mtp.MtpObjectInfo oi = m.getObjectInfo(h);
+                    camDone++;
+                    if (oi == null) continue;
+                    if (oi.getFormat() == 0x3001) { q.add(new int[] { cur[0], h }); continue; }
+                    String name = oi.getName();
+                    if (name == null || !CAM_IMG.matcher(name).matches()) continue;
+                    long size = oi.getCompressedSizeLong();
+                    JSONObject o = new JSONObject();
+                    o.put("name", name); o.put("size", size);
+                    o.put("locked", oi.getProtectionStatus() != 0);
+                    try {
+                        byte[] head = new byte[(int) Math.min(size, 131072)];
+                        long n = m.getPartialObject(h, 0, head.length, head);
+                        if (n > 0) o.put("head", Base64.encodeToString(head, 0, (int) n, Base64.NO_WRAP));
+                    } catch (Exception ignored) {}
+                    try { byte[] t = m.getThumbnail(h); if (t != null && t.length > 0) o.put("thumb", Base64.encodeToString(t, Base64.NO_WRAP)); } catch (Exception ignored) {}
+                    camAdd(o, Integer.valueOf(h));
+                }
+            }
+            camSet("ready", "");
+        } catch (Exception e) { Log.e(TAG, "camScanUsb", e); camSet("error", "Lettura fotocamera fallita: " + e.getMessage()); }
+    }
+
+    private void camScanCard(Uri tree) {
+        try {
+            camReset(folderDisplay(tree));
+            camSet("scanning", "");
+            android.content.ContentResolver cr = getContentResolver();
+            java.util.ArrayDeque<String> q = new java.util.ArrayDeque<>();
+            q.add(DocumentsContract.getTreeDocumentId(tree));
+            String[] cols = { DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_FLAGS };
+            while (!q.isEmpty()) {
+                String pid = q.poll();
+                try (Cursor c = cr.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, pid), cols, null, null, null)) {
+                    if (c == null) continue;
+                    camTotal += c.getCount();
+                    while (c.moveToNext()) {
+                        camDone++;
+                        String did = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                        if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) { if (name != null && !name.startsWith(".")) q.add(did); continue; }
+                        if (name == null || !CAM_IMG.matcher(name).matches()) continue;
+                        Uri u = DocumentsContract.buildDocumentUriUsingTree(tree, did);
+                        long size = c.isNull(3) ? 0 : c.getLong(3);
+                        int flags = c.isNull(4) ? 0 : c.getInt(4);
+                        JSONObject o = new JSONObject();
+                        o.put("name", name); o.put("size", size);
+                        // Camera "protect" sets the DCF read-only attribute: the provider then omits FLAG_SUPPORTS_WRITE.
+                        o.put("locked", (flags & DocumentsContract.Document.FLAG_SUPPORTS_WRITE) == 0);
+                        try (InputStream in = cr.openInputStream(u)) {
+                            if (in != null) {
+                                byte[] head = new byte[(int) Math.min(size > 0 ? size : 262144, 262144)];
+                                int off = 0, n;
+                                while (off < head.length && (n = in.read(head, off, head.length - off)) > 0) off += n;
+                                if (off > 0) o.put("head", Base64.encodeToString(head, 0, off, Base64.NO_WRAP));
+                            }
+                        } catch (Exception ignored) {}
+                        if (name.toLowerCase(java.util.Locale.ROOT).matches(".+\\\\.(jpe?g|png|heic|heif)$")) {
+                            try {
+                                android.graphics.Bitmap b = DocumentsContract.getDocumentThumbnail(cr, u, new android.graphics.Point(320, 320), null);
+                                if (b != null) { java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(); b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, bo); o.put("thumb", Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP)); }
+                            } catch (Exception ignored) {}
+                        }
+                        camAdd(o, u);
+                    }
+                }
+            }
+            camSet("ready", "");
+        } catch (Exception e) { Log.e(TAG, "camScanCard", e); camSet("error", "Lettura scheda fallita: " + e.getMessage()); }
+    }
+
+    // Copies the chosen photos to the receiver destination (same folder as FTP) and hands them to the grid.
+    private void camImportNow(int[] idx) {
+        camSet("importing", ""); camDone = 0; camTotal = idx.length;
+        int ok = 0; String lastErr = "";
+        for (int k : idx) {
+            JSONObject it; Object ref;
+            synchronized (camItems) { if (k < 0 || k >= camItems.size()) { camDone++; continue; } it = camItems.get(k); ref = camRefs.get(k); }
+            FtpDestination dest = null; File temp = null;
+            try {
+                String name = it.getString("name");
+                temp = File.createTempFile("cam_", ".tmp", cacheDir());
+                if (ref instanceof Integer) {
+                    android.mtp.MtpDevice m = camMtp;
+                    if (m == null || !m.importFile((Integer) ref, temp.getAbsolutePath())) throw new java.io.IOException("trasferimento USB interrotto");
+                } else {
+                    try (InputStream in = getContentResolver().openInputStream((Uri) ref); OutputStream os = new FileOutputStream(temp)) {
+                        if (in == null) throw new java.io.IOException("file non leggibile");
+                        byte[] b = new byte[1 << 16]; int n; while ((n = in.read(b)) > 0) os.write(b, 0, n);
+                    }
+                }
+                dest = ftpDestination(ftpSafe(name));
+                try (InputStream in = new java.io.FileInputStream(temp); OutputStream os = dest.open()) {
+                    byte[] b = new byte[1 << 16]; int n; while ((n = in.read(b)) > 0) os.write(b, 0, n);
+                }
+                dest.finish();
+                String id = "cam" + (++seq);
+                JSONObject o = new JSONObject();
+                o.put("id", id); o.put("name", dest.name); o.put("orig", name); o.put("type", ftpMime(dest.name)); o.put("size", temp.length());
+                o.put("path", temp.getAbsolutePath()); o.put("cam", true); o.put("locked", it.optBoolean("locked"));
+                synchronized (cached) { cached.put(id, temp); }
+                synchronized (readyFiles) { readyFiles.add(o); }
+                ok++;
+            } catch (Exception e) {
+                Log.e(TAG, "camImport", e);
+                if (dest != null) dest.abort();
+                if (temp != null) temp.delete();
+                lastErr = e.getMessage();
+            }
+            camDone++;
+        }
+        pushToJs();
+        if (ok == idx.length) camSet("imported", "");
+        else camSet("ready", (idx.length - ok) + " foto non importate: " + lastErr);
     }
 }
 `);
