@@ -27,3 +27,30 @@ export function loadMode(): ImportMode | null {
     return v === "locked" || v === "lockedOrStars" || v === "all" ? v : null;
   } catch { return null; }
 }
+
+// ---- Already-imported memory: a photo is identified by source (camera/card), slot, name and size. ----
+export const IMPORTED_KEY = "loma.camImport.imported";
+export const SKIP_IMPORTED_KEY = "loma.camImport.skipImported";
+export type ImportIdentity = { name: string; size: number; slot?: number | undefined };
+
+export const importId = (source: string, i: ImportIdentity) => `${source}|${i.slot ?? 0}|${i.name}|${i.size}`;
+
+export function loadImported(): Set<string> {
+  try { const v = JSON.parse(localStorage.getItem(IMPORTED_KEY) || "[]"); return new Set(Array.isArray(v) ? v : []); } catch { return new Set(); }
+}
+export function rememberImported(source: string, items: ImportIdentity[]): Set<string> {
+  const s = loadImported();
+  items.forEach((i) => s.add(importId(source, i)));
+  const arr = [...s].slice(-20000);
+  try { localStorage.setItem(IMPORTED_KEY, JSON.stringify(arr)); } catch { /* full */ }
+  return new Set(arr);
+}
+export const loadSkipImported = () => { try { return localStorage.getItem(SKIP_IMPORTED_KEY) !== "0"; } catch { return true; } };
+
+/** Pre-selection: filter mode, then (when skipping) drop photos already imported from this same source. */
+export function pickNew<T extends ImportCandidate & ImportIdentity>(items: T[], mode: ImportMode, minStars: number, source: string, imported: Set<string>, skip: boolean): Set<string> {
+  const base = pickForImport(items, mode, minStars);
+  if (!skip) return base;
+  for (const i of items) if (imported.has(importId(source, i))) base.delete(i.key);
+  return base;
+}

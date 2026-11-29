@@ -2,10 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Camera, HardDrive, Lock, Star, X, Check, ImageOff, Loader2, FolderOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { IMAGE_RE, readCullTags, scanCullBytes } from "./culling";
-import { IMPORT_MODE_KEY, IMPORT_STARS_KEY, MODE_LABELS, loadMode, pickForImport, type ImportMode } from "./camera-import";
+import { IMPORT_MODE_KEY, IMPORT_STARS_KEY, MODE_LABELS, loadMode, type ImportMode, importId, loadImported, rememberImported, loadSkipImported, pickNew, SKIP_IMPORTED_KEY } from "./camera-import";
 
-type Item = { key: string; idx: number; name: string; size: number; locked: boolean; rating: number; thumb: string | null; file?: File };
-type Status = { state: string; error: string; source: string; done: number; total: number; count: number };
+type Item = { key: string; idx: number; name: string; size: number; locked: boolean; rating: number; thumb: string | null; file?: File; slot?: number | undefined };
+type Status = { state: string; error: string; source: string; done: number; total: number; count: number; slots?: string[] };
 
 const b64bytes = (s: string) => { const bin = atob(s); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; };
 
@@ -36,6 +36,9 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
   const [folderError, setFolderError] = useState("");
   const [receiverRunning, setReceiverRunning] = useState(false);
   const [onlySel, setOnlySel] = useState(false);
+  const [slot, setSlot] = useState(0);
+  const [skipDone, setSkipDone] = useState(loadSkipImported);
+  const [imported, setImported] = useState(loadImported);
   const loaded = useRef(0);
   const touched = useRef(false);
   const dirInput = useRef<HTMLInputElement>(null);
@@ -44,10 +47,16 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
   const chooseStars = (n: number) => { setMinStars(n); touched.current = false; localStorage.setItem(IMPORT_STARS_KEY, String(n)); };
 
   // Re-apply the filter whenever the list or filter changes (until the user hand-edits the selection).
-  useEffect(() => { if (mode && !touched.current) setSel(pickForImport(items, mode, minStars)); }, [items, mode, minStars]);
+  const slots = status.slots ?? [];
+  const shown = useMemo(() => (slot && slots.length > 1 ? items.filter((i) => i.slot === slot) : items), [items, slot, slots.length]);
+  const isDone = (i: Item) => imported.has(importId(status.source, i));
+  const doneCount = useMemo(() => shown.filter((i) => imported.has(importId(status.source, i))).length, [shown, imported, status.source]);
+  useEffect(() => { if (mode && !touched.current) setSel(pickNew(shown, mode, minStars, status.source, imported, skipDone)); }, [shown, mode, minStars, skipDone, imported, status.source]);
+  const chooseSlot = (n: number) => { setSlot(n); touched.current = false; };
+  const toggleSkip = () => { const v = !skipDone; setSkipDone(v); touched.current = false; localStorage.setItem(SKIP_IMPORTED_KEY, v ? "1" : "0"); };
   useEffect(() => () => { items.forEach((i) => i.thumb && URL.revokeObjectURL(i.thumb)); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const reset = () => { loaded.current = 0; touched.current = false; setItems([]); };
+  const reset = () => { loaded.current = 0; touched.current = false; setSlot(0); setItems([]); };
 
   // Android: poll native scan/import progress and pull new items as they are found.
   useEffect(() => {
@@ -70,7 +79,7 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
         const currentDest = bridge.camDest?.();
         if (currentDest) setDest(currentDest);
         if (s.count > loaded.current) {
-          const raw = JSON.parse(bridge.camItems(loaded.current)) as { i: number; name: string; size: number; locked: boolean; thumb?: string; head?: string }[];
+          const raw = JSON.parse(bridge.camItems(loaded.current)) as { i: number; name: string; size: number; locked: boolean; slot?: number; thumb?: string; head?: string }[];
           loaded.current += raw.length;
           const next: Item[] = [];
           for (const r of raw) {
@@ -78,7 +87,7 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
             const rating = head ? scanCullBytes(head).rating ?? 0 : 0;
             let thumb = r.thumb ? URL.createObjectURL(new Blob([b64bytes(r.thumb) as BlobPart], { type: "image/jpeg" })) : null;
             if (!thumb && head) thumb = await thumbFromHead(head);
-            next.push({ key: String(r.i), idx: r.i, name: r.name, size: r.size, locked: r.locked, rating, thumb });
+            next.push({ key: String(r.i), idx: r.i, name: r.name, size: r.size, locked: r.locked, rating, thumb, slot: r.slot });
           }
           setItems((p) => [...p, ...next]);
         }
@@ -129,9 +138,10 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
     setStatus((s) => ({ ...s, state: "ready", done: files.length, count: out.length }));
   };
 
-  const chosen = useMemo(() => items.filter((i) => sel.has(i.key)), [items, sel]);
+  const chosen = useMemo(() => shown.filter((i) => sel.has(i.key)), [shown, sel]);
   const doImport = () => {
     if (!chosen.length) return;
+    setImported(rememberImported(status.source, chosen));
     if (native) {
       const meta = camMeta();
       chosen.forEach((i) => meta.set(i.name, { locked: i.locked, rating: i.rating }));
@@ -146,7 +156,7 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
 
   const toggle = (k: string) => { touched.current = true; setSel((s) => { const n = new Set(s); if (n.has(k)) n.delete(k); else n.add(k); return n; }); };
   const busy = status.state === "scanning" || status.state === "permission" || status.state === "importing";
-  const locked = items.filter((i) => i.locked).length, rated = items.filter((i) => i.rating > 0).length;
+  const locked = shown.filter((i) => i.locked).length, rated = shown.filter((i) => i.rating > 0).length;
   const chip = (a: boolean) => `rounded px-2.5 py-1 text-xs whitespace-nowrap ${a ? "bg-primary text-primary-foreground" : "bg-secondary text-secondary-foreground hover:bg-accent"}`;
 
   return (
@@ -184,9 +194,22 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
                 </span>
               )}
             </div>
+            {(slots.length > 1 || items.length > 0) && <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2 text-xs">
+              {slots.length > 1 && <>
+                <span className="text-muted-foreground">Importa da:</span>
+                <button className={chip(slot === 0)} onClick={() => chooseSlot(0)}>Tutte le schede</button>
+                {slots.map((l, k) => <button key={k} className={chip(slot === k + 1)} onClick={() => chooseSlot(k + 1)}>{l} · {items.filter((i) => i.slot === k + 1).length}</button>)}
+                <span className="mx-1 h-4 w-px bg-border" />
+              </>}
+              <button role="switch" aria-checked={skipDone} onClick={toggleSkip} className="flex items-center gap-2">
+                <span className={`relative h-4 w-7 rounded-full transition-colors ${skipDone ? "bg-primary" : "bg-secondary"}`}><span className={`absolute top-0.5 h-3 w-3 rounded-full bg-background transition-all ${skipDone ? "left-3.5" : "left-0.5"}`} /></span>
+                Escludi già importate
+              </button>
+              {doneCount > 0 && <span className="text-muted-foreground">{doneCount} già importate</span>}
+            </div>}
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2 text-xs text-muted-foreground">
               {status.source && <span className="text-foreground">{status.source}</span>}
-              {items.length > 0 && <span>{items.length} foto · <Lock className="inline h-3 w-3" /> {locked} · <Star className="inline h-3 w-3" /> {rated}</span>}
+              {items.length > 0 && <span>{shown.length} foto · <Lock className="inline h-3 w-3" /> {locked} · <Star className="inline h-3 w-3" /> {rated}</span>}
               {busy && <span className="flex items-center gap-1 text-primary"><Loader2 className="h-3 w-3 animate-spin" />
                 {status.state === "permission" ? "Consenti l'accesso alla fotocamera nella finestra di Android…" : status.state === "importing" ? `Importazione ${status.done}/${status.total}…` : `Lettura ${status.done}${status.total ? "/" + status.total : ""}…`}</span>}
               {status.error && <span className="text-destructive">{status.error}</span>}
@@ -199,11 +222,12 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
             </div>
             <div className="min-h-[200px] flex-1 overflow-y-auto p-3">
             <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(140px, 1fr))", gridAutoRows: "142px" }}>
-              {(onlySel ? chosen : items).map((i) => (
+              {(onlySel ? chosen : shown).map((i) => (
                 <button key={i.key} onClick={() => toggle(i.key)} aria-pressed={sel.has(i.key)} style={{ contentVisibility: "auto", containIntrinsicSize: "142px" }} className={`relative flex h-[142px] shrink-0 flex-col overflow-hidden rounded-md border-2 bg-background text-left ${sel.has(i.key) ? "border-primary" : "border-transparent opacity-60"}`}>
                   <div className="relative h-[108px] w-full shrink-0 bg-canvas">
                     {i.thumb ? <img src={i.thumb} alt={i.name} loading="lazy" decoding="async" className="h-full w-full object-contain" draggable={false} /> : <div className="flex h-full items-center justify-center text-muted-foreground"><ImageOff className="h-5 w-5" /></div>}
                     <span className={`absolute bottom-1 left-1 flex h-5 w-5 items-center justify-center rounded-full border-2 ${sel.has(i.key) ? "border-primary bg-primary text-primary-foreground" : "border-foreground/60 bg-background/60 text-transparent"}`}><Check className="h-3 w-3" /></span>
+                    {isDone(i) && <span className="absolute left-1 top-1 rounded bg-background/85 px-1 text-[10px] text-muted-foreground">Già importata</span>}
                     {i.locked && <span className="absolute right-1 top-1 rounded bg-background/80 p-0.5 text-chart-3"><Lock className="h-3.5 w-3.5" /></span>}
                   </div>
                   <div className="flex items-center gap-1 px-1.5 py-1">
@@ -216,8 +240,8 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
             </div>
             </div>
             <div className="flex flex-wrap items-center gap-2 border-t border-border px-4 py-3">
-              <span className="text-sm">{chosen.length} di {items.length} selezionate</span>
-              <button className={chip(false)} onClick={() => { touched.current = true; setSel(new Set(items.map((i) => i.key))); }}>Tutte</button>
+              <span className="text-sm">{chosen.length} di {shown.length} selezionate</span>
+              <button className={chip(false)} onClick={() => { touched.current = true; setSel(new Set(shown.map((i) => i.key))); }}>Tutte</button>
               <button className={chip(false)} onClick={() => { touched.current = true; setSel(new Set()); }}>Nessuna</button>
               <button className={chip(onlySel)} aria-pressed={onlySel} onClick={() => setOnlySel((v) => !v)}>Mostra solo selezionate</button>
               <Button className="ml-auto" onClick={doImport} disabled={!chosen.length || busy}>Importa {chosen.length} foto</Button>

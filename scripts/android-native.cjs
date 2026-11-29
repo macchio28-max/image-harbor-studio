@@ -501,6 +501,7 @@ public class MainActivity extends BridgeActivity {
                 int n; synchronized (camItems) { n = camItems.size(); }
                 o.put("state", camState); o.put("error", camError); o.put("source", camSource);
                 o.put("done", camDone); o.put("total", camTotal); o.put("count", n);
+                JSONArray sl = new JSONArray(); synchronized (camSlots) { for (String x : camSlots) sl.put(x); } o.put("slots", sl);
                 return o.toString();
             } catch (Exception e) { return "{}"; }
         }
@@ -868,10 +869,12 @@ public class MainActivity extends BridgeActivity {
     private volatile String camState = "idle", camError = "", camSource = "";
     private volatile int camDone = 0, camTotal = 0;
     private volatile android.mtp.MtpDevice camMtp;
+    private final List<String> camSlots = new ArrayList<>(); // USB camera storage labels (Scheda 1, Scheda 2…)
 
     private void camSet(String s, String e) { camState = s; camError = e == null ? "" : e; }
     private void camReset(String source) {
         synchronized (camItems) { camItems.clear(); camRefs.clear(); }
+        synchronized (camSlots) { camSlots.clear(); }
         camDone = 0; camTotal = 0; camSource = source;
     }
     private void camCloseMtp() { try { if (camMtp != null) camMtp.close(); } catch (Exception ignored) {} camMtp = null; }
@@ -917,10 +920,15 @@ public class MainActivity extends BridgeActivity {
             camMtp = m;
             android.mtp.MtpDeviceInfo info = m.getDeviceInfo();
             if (info != null) camSource = (info.getManufacturer() + " " + info.getModel()).trim();
-            java.util.ArrayDeque<int[]> q = new java.util.ArrayDeque<>(); // {storage, parent}
+            java.util.ArrayDeque<int[]> q = new java.util.ArrayDeque<>(); // {storage, parent, slot}
             java.util.HashSet<Integer> seen = new java.util.HashSet<>();
             int[] st = m.getStorageIds();
-            if (st != null) for (int s : st) q.add(new int[] { s, 0 });
+            if (st != null) for (int k = 0; k < st.length; k++) {
+                String lab = "Scheda " + (k + 1);
+                try { android.mtp.MtpStorageInfo si = m.getStorageInfo(st[k]); if (si != null && si.getDescription() != null && !si.getDescription().trim().isEmpty()) lab += " (" + si.getDescription().trim() + ")"; } catch (Exception ignored) {}
+                synchronized (camSlots) { camSlots.add(lab); }
+                q.add(new int[] { st[k], 0, k + 1 });
+            }
             while (!q.isEmpty()) {
                 int[] cur = q.poll();
                 int[] hs = m.getObjectHandles(cur[0], 0, cur[1]);
@@ -931,13 +939,13 @@ public class MainActivity extends BridgeActivity {
                     android.mtp.MtpObjectInfo oi = m.getObjectInfo(h);
                     camDone++;
                     if (oi == null) continue;
-                    if (oi.getFormat() == 0x3001) { q.add(new int[] { cur[0], h }); continue; }
+                    if (oi.getFormat() == 0x3001) { q.add(new int[] { cur[0], h, cur[2] }); continue; }
                     String name = oi.getName();
                     if (name == null || !CAM_IMG.matcher(name).matches()) continue;
                     long size = oi.getCompressedSizeLong();
                     JSONObject o = new JSONObject();
                     o.put("name", name); o.put("size", size);
-                    o.put("locked", oi.getProtectionStatus() != 0);
+                    o.put("locked", oi.getProtectionStatus() != 0); o.put("slot", cur[2]);
                     try {
                         byte[] head = new byte[(int) Math.min(size, 131072)];
                         long n = m.getPartialObject(h, 0, head.length, head);
