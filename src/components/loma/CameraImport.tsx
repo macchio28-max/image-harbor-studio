@@ -33,6 +33,7 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [status, setStatus] = useState<Status>({ state: "idle", error: "", source: "", done: 0, total: 0, count: 0 });
   const [dest, setDest] = useState("");
+  const [onlySel, setOnlySel] = useState(false);
   const loaded = useRef(0);
   const touched = useRef(false);
   const dirInput = useRef<HTMLInputElement>(null);
@@ -168,11 +169,12 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
               {status.error && <span className="text-destructive">{status.error}</span>}
               {native && dest && <span className="ml-auto flex items-center gap-1"><FolderOpen className="h-3 w-3" />Destinazione: {dest}</span>}
             </div>
-            <div className="grid min-h-[200px] flex-1 content-start gap-2 overflow-y-auto p-3" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(130px, 1fr))" }}>
-              {items.map((i) => (
-                <button key={i.key} onClick={() => toggle(i.key)} aria-pressed={sel.has(i.key)} className={`relative flex flex-col overflow-hidden rounded-md border-2 bg-background text-left ${sel.has(i.key) ? "border-primary" : "border-transparent opacity-60"}`}>
-                  <div className="relative h-24 w-full bg-canvas">
-                    {i.thumb ? <img src={i.thumb} alt={i.name} className="h-full w-full object-contain" draggable={false} /> : <div className="flex h-full items-center justify-center text-muted-foreground"><ImageOff className="h-5 w-5" /></div>}
+            <div className="min-h-[200px] flex-1 overflow-y-auto p-3">
+            <div className="grid gap-2" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(140px, 1fr))", gridAutoRows: "142px" }}>
+              {(onlySel ? chosen : items).map((i) => (
+                <button key={i.key} onClick={() => toggle(i.key)} aria-pressed={sel.has(i.key)} style={{ contentVisibility: "auto", containIntrinsicSize: "142px" }} className={`relative flex h-[142px] shrink-0 flex-col overflow-hidden rounded-md border-2 bg-background text-left ${sel.has(i.key) ? "border-primary" : "border-transparent opacity-60"}`}>
+                  <div className="relative h-[108px] w-full shrink-0 bg-canvas">
+                    {i.thumb ? <img src={i.thumb} alt={i.name} loading="lazy" decoding="async" className="h-full w-full object-contain" draggable={false} /> : <div className="flex h-full items-center justify-center text-muted-foreground"><ImageOff className="h-5 w-5" /></div>}
                     <span className={`absolute bottom-1 left-1 flex h-5 w-5 items-center justify-center rounded-full border-2 ${sel.has(i.key) ? "border-primary bg-primary text-primary-foreground" : "border-foreground/60 bg-background/60 text-transparent"}`}><Check className="h-3 w-3" /></span>
                     {i.locked && <span className="absolute right-1 top-1 rounded bg-background/80 p-0.5 text-chart-3"><Lock className="h-3.5 w-3.5" /></span>}
                   </div>
@@ -184,10 +186,12 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
               ))}
               {!items.length && !busy && <div className="col-span-full py-10 text-center text-sm text-muted-foreground">{native ? "Collega la fotocamera (USB) oppure scegli la scheda SD / il lettore." : "Scegli la cartella della scheda SD (di solito DCIM)."}</div>}
             </div>
+            </div>
             <div className="flex flex-wrap items-center gap-2 border-t border-border px-4 py-3">
               <span className="text-sm">{chosen.length} di {items.length} selezionate</span>
               <button className={chip(false)} onClick={() => { touched.current = true; setSel(new Set(items.map((i) => i.key))); }}>Tutte</button>
               <button className={chip(false)} onClick={() => { touched.current = true; setSel(new Set()); }}>Nessuna</button>
+              <button className={chip(onlySel)} aria-pressed={onlySel} onClick={() => setOnlySel((v) => !v)}>Mostra solo selezionate</button>
               <Button className="ml-auto" onClick={doImport} disabled={!chosen.length || busy}>Importa {chosen.length} foto</Button>
             </div>
           </>

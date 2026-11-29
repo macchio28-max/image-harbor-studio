@@ -690,7 +690,8 @@ public class MainActivity extends BridgeActivity {
             dest.uri = DocumentsContract.createDocument(getContentResolver(), DocumentsContract.buildDocumentUriUsingTree(tree, id), ftpMime(dest.name), dest.name);
             if (dest.uri == null) throw new java.io.IOException("Impossibile creare il file nella cartella scelta");
         } else if (android.os.Build.VERSION.SDK_INT >= 29) {
-            Uri collection = android.provider.MediaStore.Files.getContentUri("external");
+            // Images collection: Files collection refuses Pictures/ on Android 10+ (only Download/Documents allowed).
+            Uri collection = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
             String relative = android.os.Environment.DIRECTORY_PICTURES + "/LoMa FTP/";
             try (Cursor c = getContentResolver().query(collection, new String[]{android.provider.MediaStore.MediaColumns.DISPLAY_NAME},
                 android.provider.MediaStore.MediaColumns.RELATIVE_PATH + "=?", new String[]{relative}, null)) {
@@ -700,7 +701,9 @@ public class MainActivity extends BridgeActivity {
             int k = 0; do { dest.name = numberedName(requested, k++); } while (names.contains(dest.name));
             android.content.ContentValues values = new android.content.ContentValues();
             values.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, dest.name);
-            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, ftpMime(dest.name));
+            String mime = ftpMime(dest.name);
+            if (!mime.startsWith("image/")) mime = "image/x-" + dest.name.substring(dest.name.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT);
+            values.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime);
             values.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, relative);
             values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
             dest.uri = getContentResolver().insert(collection, values);
