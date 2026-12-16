@@ -56,38 +56,48 @@ export function scanXmpText(txt: string): { rating: number | null; flagged: bool
   return { rating: rating == null ? null : clampR(rating), flagged };
 }
 
-/** TIFF IFD0 at `base`: Rating 0x4746, RatingPercent 0x4749 and XMP pointer 0x02bc. */
+/** TIFF at `base`: Rating 0x4746 / RatingPercent 0x4749 in IFD0 and in the Exif sub-IFD (0x8769), plus the XMP pointer 0x02bc. */
 export function readIfd0(bytes: Uint8Array, base = 0): { rating: number | null; xmp: { off: number; len: number } | null } {
   const out = { rating: null as number | null, xmp: null as { off: number; len: number } | null };
-  if (bytes.length < base + 16) return out;
+  if (base < 0 || bytes.length < base + 16) return out;
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const bo = dv.getUint16(base);
   const le = bo === 0x4949;
   if (!le && bo !== 0x4d4d) return out;
-  const ifd = base + dv.getUint32(base + 4, le);
-  if (ifd + 2 > bytes.length) return out;
-  const n = dv.getUint16(ifd, le);
-  for (let i = 0; i < n && ifd + 2 + i * 12 + 12 <= bytes.length; i++) {
-    const e = ifd + 2 + i * 12;
-    const tag = dv.getUint16(e, le), type = dv.getUint16(e + 2, le);
-    const v16 = () => (type === 3 ? dv.getUint16(e + 8, le) : dv.getUint32(e + 8, le));
-    if (tag === 0x4746) out.rating = Math.max(out.rating ?? 0, clampR(v16()));
-    else if (tag === 0x4749) out.rating = Math.max(out.rating ?? 0, clampR(v16() / 20));
-    else if (tag === 0x02bc) out.xmp = { off: base + dv.getUint32(e + 8, le), len: dv.getUint32(e + 4, le) };
-  }
+  const walk = (ifd: number, sub: boolean) => {
+    if (ifd <= base || ifd + 2 > bytes.length) return;
+    const n = dv.getUint16(ifd, le);
+    for (let i = 0; i < n && ifd + 2 + i * 12 + 12 <= bytes.length; i++) {
+      const e = ifd + 2 + i * 12;
+      const tag = dv.getUint16(e, le), type = dv.getUint16(e + 2, le);
+      const v16 = () => (type === 3 ? dv.getUint16(e + 8, le) : dv.getUint32(e + 8, le));
+      if (tag === 0x4746) out.rating = Math.max(out.rating ?? 0, clampR(v16()));
+      else if (tag === 0x4749) out.rating = Math.max(out.rating ?? 0, clampR(v16() / 20));
+      else if (tag === 0x02bc && !sub) out.xmp = { off: base + dv.getUint32(e + 8, le), len: dv.getUint32(e + 4, le) };
+      else if (tag === 0x8769 && !sub) walk(base + dv.getUint32(e + 8, le), true);
+    }
+  };
+  walk(base + dv.getUint32(base + 4, le), false);
   return out;
 }
 
-/** Byte-level culling tags: XMP packet (CR2/CR3/NEF/ARW/DNG/JPEG) + TIFF IFD0 Rating (CR2/NEF/ARW) + CR3 CMT1. */
+/** Byte-level culling tags: XMP packet (CR2/CR3/NEF/ARW/DNG/JPEG) + TIFF Rating (CR2/NEF/ARW), JPEG Exif segment and CR3 CMT1/CMT2 boxes. */
 export function scanCullBytes(bytes: Uint8Array): { rating: number | null; flagged: boolean } {
   const txt = new TextDecoder("latin1").decode(bytes);
   const x = scanXmpText(txt);
   let rating = x.rating;
   const bump = (r: number | null) => { if (r != null) rating = Math.max(rating ?? 0, r); };
   bump(readIfd0(bytes, 0).rating);
-  // CR3: IFD0 lives inside the "CMT1" box of the Canon uuid in moov.
-  const cmt = txt.indexOf("CMT1");
-  if (cmt > 0) bump(readIfd0(bytes, cmt + 4).rating);
+  // JPEG: the TIFF block sits right after the "Exif\0\0" marker of the APP1 segment.
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    const ex = txt.indexOf("Exif\0\0");
+    if (ex > 0 && ex < 65536) bump(readIfd0(bytes, ex + 6).rating);
+  }
+  // CR3: IFD0 lives inside the "CMT1" box and the Exif IFD inside "CMT2" of the Canon uuid in moov.
+  for (const box of ["CMT1", "CMT2"]) {
+    const at = txt.indexOf(box);
+    if (at > 0) bump(readIfd0(bytes, at + 4).rating);
+  }
   return { rating, flagged: x.flagged };
 }
 

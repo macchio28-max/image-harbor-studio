@@ -942,6 +942,57 @@ public class MainActivity extends BridgeActivity {
         synchronized (camItems) { try { o.put("i", camItems.size()); } catch (Exception ignored) {} camItems.add(o); camRefs.add(ref); }
     }
 
+    private interface CamRead { int at(long off, byte[] buf, int len) throws Exception; }
+    private static long camU32(byte[] b, int o, boolean le) {
+        long a = b[o] & 0xff, c = b[o + 1] & 0xff, d = b[o + 2] & 0xff, e = b[o + 3] & 0xff;
+        return le ? (a | c << 8 | d << 16 | e << 24) : (a << 24 | c << 16 | d << 8 | e);
+    }
+    private static int camU16(byte[] b, int o, boolean le) {
+        int a = b[o] & 0xff, c = b[o + 1] & 0xff;
+        return le ? (a | c << 8) : (a << 8 | c);
+    }
+    /** Stars live in the XMP block, which can sit beyond the first bytes read: CR2/TIFF IFD0 pointer 0x02bc, CR3 top-level XMP uuid box after moov. Returns that block, or null when the head already holds it. */
+    private byte[] camXmpBeyond(byte[] h, int n, long size, CamRead rd) {
+        try {
+            if (n < 16) return null;
+            long off = -1, len = 0;
+            if ((h[0] == 0x49 && h[1] == 0x49) || (h[0] == 0x4d && h[1] == 0x4d)) {
+                boolean le = h[0] == 0x49;
+                long ifd = camU32(h, 4, le);
+                if (ifd < 8 || ifd + 2 > n) return null;
+                int cnt = camU16(h, (int) ifd, le);
+                for (int i = 0; i < cnt; i++) {
+                    int e = (int) ifd + 2 + i * 12;
+                    if (e + 12 > n) break;
+                    if (camU16(h, e, le) == 0x02bc) { len = camU32(h, e + 4, le); off = camU32(h, e + 8, le); break; }
+                }
+            } else if (h[4] == 'f' && h[5] == 't' && h[6] == 'y' && h[7] == 'p') {
+                long p = 0;
+                byte[] bh = new byte[32];
+                for (int guard = 0; guard < 16 && p + 32 <= size; guard++) {
+                    if (p + 32 <= n) System.arraycopy(h, (int) p, bh, 0, 32);
+                    else if (rd.at(p, bh, 32) < 32) break;
+                    long bs = camU32(bh, 0, false);
+                    int hdr = 8;
+                    if (bs == 1) { bs = (camU32(bh, 8, false) << 32) | camU32(bh, 12, false); hdr = 16; }
+                    if (bs < 8) break;
+                    boolean uuid = bh[4] == 'u' && bh[5] == 'u' && bh[6] == 'i' && bh[7] == 'd';
+                    // Adobe XMP uuid be7acfcb-97a9-42e8-9c71-999491e3afac
+                    if (uuid && (bh[hdr] & 0xff) == 0xbe && (bh[hdr + 1] & 0xff) == 0x7a && (bh[hdr + 2] & 0xff) == 0xcf && (bh[hdr + 3] & 0xff) == 0xcb) { off = p; len = bs; break; }
+                    if (bh[4] == 'm' && bh[5] == 'd' && bh[6] == 'a' && bh[7] == 't') break;
+                    p += bs;
+                }
+            }
+            if (off < 0 || len <= 0 || off >= size) return null;
+            len = Math.min(Math.min(len, 262144), size - off);
+            if (off + len <= n) return null;
+            byte[] x = new byte[(int) len];
+            int got = rd.at(off, x, x.length);
+            if (got <= 0) return null;
+            return got == x.length ? x : java.util.Arrays.copyOf(x, got);
+        } catch (Exception e) { return null; }
+    }
+
     private android.hardware.usb.UsbDevice camFind() {
         android.hardware.usb.UsbManager um = (android.hardware.usb.UsbManager) getSystemService(USB_SERVICE);
         if (um == null) return null;
@@ -1009,7 +1060,12 @@ public class MainActivity extends BridgeActivity {
                     try {
                         byte[] head = new byte[(int) Math.min(size, 131072)];
                         long n = m.getPartialObject(h, 0, head.length, head);
-                        if (n > 0) o.put("head", Base64.encodeToString(head, 0, (int) n, Base64.NO_WRAP));
+                        if (n > 0) {
+                            o.put("head", Base64.encodeToString(head, 0, (int) n, Base64.NO_WRAP));
+                            final int fh = h;
+                            byte[] x = camXmpBeyond(head, (int) n, size, (off, buf, len) -> (int) m.getPartialObject(fh, off, len, buf));
+                            if (x != null) o.put("head2", Base64.encodeToString(x, Base64.NO_WRAP));
+                        }
                     } catch (Exception ignored) {}
                     try { byte[] t = m.getThumbnail(h); if (t != null && t.length > 0) o.put("thumb", Base64.encodeToString(t, Base64.NO_WRAP)); } catch (Exception ignored) {}
                     camAdd(o, Integer.valueOf(h));
@@ -1050,7 +1106,19 @@ public class MainActivity extends BridgeActivity {
                                 byte[] head = new byte[(int) Math.min(size > 0 ? size : 262144, 262144)];
                                 int off = 0, n;
                                 while (off < head.length && (n = in.read(head, off, head.length - off)) > 0) off += n;
-                                if (off > 0) o.put("head", Base64.encodeToString(head, 0, off, Base64.NO_WRAP));
+                                if (off > 0) {
+                                    o.put("head", Base64.encodeToString(head, 0, off, Base64.NO_WRAP));
+                                    try (android.os.ParcelFileDescriptor pfd = cr.openFileDescriptor(u, "r"); java.io.FileInputStream fi = new java.io.FileInputStream(pfd.getFileDescriptor())) {
+                                        final java.nio.channels.FileChannel ch = fi.getChannel();
+                                        byte[] x = camXmpBeyond(head, off, size, (at, buf, len) -> {
+                                            java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(buf, 0, len);
+                                            int got = 0, r;
+                                            while (got < len && (r = ch.read(bb, at + got)) > 0) got += r;
+                                            return got;
+                                        });
+                                        if (x != null) o.put("head2", Base64.encodeToString(x, Base64.NO_WRAP));
+                                    } catch (Exception ignored) {}
+                                }
                             }
                         } catch (Exception ignored) {}
                         if (name.toLowerCase(java.util.Locale.ROOT).matches(".+\\\\.(jpe?g|png|heic|heif)$")) {

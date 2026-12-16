@@ -57,6 +57,7 @@ export function CameraImport({ onClose, onImportFiles, initialCatalog }: { onClo
   const [skipDone, setSkipDone] = useState(loadSkipImported);
   const [imported, setImported] = useState(loadImported);
   const loaded = useRef(0);
+  const [unread, setUnread] = useState(0);
   const touched = useRef(false);
   const dirInput = useRef<HTMLInputElement>(null);
 
@@ -76,7 +77,7 @@ export function CameraImport({ onClose, onImportFiles, initialCatalog }: { onClo
   const toggleSkip = () => { const v = !skipDone; setSkipDone(v); touched.current = false; localStorage.setItem(SKIP_IMPORTED_KEY, v ? "1" : "0"); };
   useEffect(() => () => { items.forEach((i) => i.thumb && URL.revokeObjectURL(i.thumb)); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const reset = () => { loaded.current = 0; touched.current = false; setSlot(0); setItems([]); };
+  const reset = () => { loaded.current = 0; touched.current = false; setSlot(0); setItems([]); setUnread(0); };
 
   // Android: poll native scan/import progress and pull new items as they are found.
   useEffect(() => {
@@ -99,17 +100,21 @@ export function CameraImport({ onClose, onImportFiles, initialCatalog }: { onClo
         const currentDest = bridge.camDest?.();
         if (currentDest) setDest(currentDest);
         if (s.count > loaded.current) {
-          const raw = JSON.parse(bridge.camItems(loaded.current)) as { i: number; name: string; size: number; locked: boolean; slot?: number; thumb?: string; head?: string }[];
+          const raw = JSON.parse(bridge.camItems(loaded.current)) as { i: number; name: string; size: number; locked: boolean; slot?: number; thumb?: string; head?: string; head2?: string }[];
           loaded.current += raw.length;
           const next: Item[] = [];
+          let blind = 0;
           for (const r of raw) {
             const head = r.head ? b64bytes(r.head) : null;
-            const rating = head ? scanCullBytes(head).rating ?? 0 : 0;
+            // head2 = XMP block the tablet read separately because it lies beyond the first bytes (CR2 pointer, CR3 box).
+            const rating = Math.max(head ? scanCullBytes(head).rating ?? 0 : 0, r.head2 ? scanCullBytes(b64bytes(r.head2)).rating ?? 0 : 0);
+            if (!head) blind++;
             let thumb = r.thumb ? URL.createObjectURL(new Blob([b64bytes(r.thumb) as BlobPart], { type: "image/jpeg" })) : null;
             if (!thumb && head) thumb = await thumbFromHead(head);
             next.push({ key: String(r.i), idx: r.i, name: r.name, size: r.size, locked: r.locked, rating, thumb, slot: r.slot });
           }
           setItems((p) => [...p, ...next]);
+          if (blind) setUnread((n) => n + blind);
         }
       } catch (e) { console.warn("camStatus", e); }
       if (!stop) setTimeout(tick, 400);
@@ -259,6 +264,7 @@ export function CameraImport({ onClose, onImportFiles, initialCatalog }: { onClo
               {busy && <span className="flex items-center gap-1 text-primary"><Loader2 className="h-3 w-3 animate-spin" />
                 {status.state === "permission" ? "Consenti l'accesso alla fotocamera nella finestra di Android…" : status.state === "importing" ? `Importazione ${status.done}/${status.total}…` : `Lettura ${status.done}${status.total ? "/" + status.total : ""}…`}</span>}
               {status.error && <span className="text-destructive">{status.error}</span>}
+              {unread > 0 && <span role="status" className="text-destructive">Stelle non leggibili per {unread} foto: la fotocamera non ha consegnato i dati. Usa «Cartella intera» o il lettore di schede.</span>}
               {native && <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
                 <span className="flex min-w-0 items-start gap-1"><FolderOpen className="h-3 w-3 shrink-0" /><span className="break-words">Destinazione: <span aria-label="Cartella di destinazione">{dest || "—"}</span></span></span>
                 <Button size="sm" variant="secondary" onClick={changeFolder} disabled={busy || receiverRunning || !bridge.pickFolder} title={receiverRunning ? "Ferma il ricevitore FTP per cambiare cartella" : undefined}><FolderOpen className="mr-1 h-4 w-4" />Cambia cartella</Button>

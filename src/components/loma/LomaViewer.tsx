@@ -583,6 +583,11 @@ export function LomaViewer() {
     const w = window as any;
     return w.LomaAndroid?.catOpen ? "android" : w.lomaDesktop?.ensureFolder ? "desktop" : "none";
   };
+  // Tablet/phone: every "Importa" entry opens LoMa's own import (catalogs, exact stars), never Android's file picker.
+  const openImport = () => {
+    if ((window as any).LomaAndroid || isTouchDevice()) { setCamTarget(catalogRef.current); setCamOpen(true); }
+    else folderInput.current?.click();
+  };
   const reopenHint = () => ((window as any).LomaAndroid
     ? "Per riaprire i cataloghi sul tablet serve la nuova APK."
     : "La riapertura dei cataloghi funziona nell'app per tablet e nell'app per Mac.");
@@ -1743,7 +1748,7 @@ export function LomaViewer() {
                 <FolderOpen className="h-5 w-5" /> Apri immagine...
               </button>
               <div className="mt-3 flex gap-2">
-                <button onClick={() => folderInput.current?.click()} className="rounded-lg bg-secondary px-4 py-2 text-sm hover:bg-accent">Importa Scheda / Cartella</button>
+                <button onClick={openImport} className="rounded-lg bg-secondary px-4 py-2 text-sm hover:bg-accent">Importa Scheda / Cartella</button>
                 <button onClick={() => setCloudHub("import")} className="rounded-lg bg-secondary px-4 py-2 text-sm hover:bg-accent">Importa da Cloud</button>
                 <button onClick={() => multiInput.current?.click()} className="rounded-lg bg-secondary px-4 py-2 text-sm hover:bg-accent">Apri Multipli</button>
               </div>
@@ -1863,7 +1868,7 @@ export function LomaViewer() {
           className={phone ? (moreOpen ? "no-drag fixed inset-x-2 bottom-16 z-50 max-h-[65vh] overflow-y-auto rounded-xl border border-border bg-card p-2 shadow-2xl" : "hidden") : "no-drag flex min-w-0 flex-1 items-stretch overflow-x-auto px-1 py-1"}>
           <div className={phone ? "flex flex-wrap items-stretch gap-1" : "flex w-full items-stretch gap-0.5"}>
         <Group>
-          <Tool icon={<HardDrive className="text-primary" />} label="Importa" tip="Importa scheda / cartella" onClick={() => folderInput.current?.click()} />
+          <Tool icon={<HardDrive className="text-primary" />} label="Importa" tip="Importa scheda / cartella" onClick={openImport} />
           <Tool icon={<Images />} label="Apri" tip="Apri più file" onClick={() => multiInput.current?.click()} />
           <Tool icon={<GalleryHorizontal />} label="Strip" tip="Filmstrip" active={stripOpen && session.length > 0 && view !== "grid"} onClick={() => {
             const on = !stripOpen;

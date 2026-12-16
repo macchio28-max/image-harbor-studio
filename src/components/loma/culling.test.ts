@@ -34,6 +34,27 @@ describe("scanCullBytes", () => {
     all.set(head); all.set(tiff, head.length);
     expect(scanCullBytes(all).rating).toBe(4);
   });
+  it("reads 2 stars from the Exif segment of a JPEG", () => {
+    const tiff = tiffWithRating(2);
+    const head = new Uint8Array([0xff, 0xd8, 0xff, 0xe1, 0, 80, 0x45, 0x78, 0x69, 0x66, 0, 0]);
+    const all = new Uint8Array(head.length + tiff.length);
+    all.set(head); all.set(tiff, head.length);
+    expect(scanCullBytes(all).rating).toBe(2);
+  });
+  it("reads 5 stars stored in the Exif sub-IFD instead of IFD0", () => {
+    const b = new Uint8Array(96), dv = new DataView(b.buffer);
+    b[0] = 0x49; b[1] = 0x49; dv.setUint16(2, 42, true); dv.setUint32(4, 8, true);
+    dv.setUint16(8, 1, true); dv.setUint16(10, 0x8769, true); dv.setUint16(12, 4, true); dv.setUint32(14, 1, true); dv.setUint32(18, 40, true);
+    dv.setUint16(40, 1, true); dv.setUint16(42, 0x4746, true); dv.setUint16(44, 3, true); dv.setUint32(46, 1, true); dv.setUint16(50, 5, true);
+    expect(scanCullBytes(b).rating).toBe(5);
+  });
+  it("reads 3 stars from a CR3 CMT2 box", () => {
+    const head = enc("....ftypcrx ....moov....uuid....CMT2");
+    const tiff = tiffWithRating(3);
+    const all = new Uint8Array(head.length + tiff.length);
+    all.set(head); all.set(tiff, head.length);
+    expect(scanCullBytes(all).rating).toBe(3);
+  });
   it("unrated file stays at 0 stars", () => {
     expect(scanCullBytes(enc("<xmp:Rating>0</xmp:Rating>")).rating).toBe(0);
   });
