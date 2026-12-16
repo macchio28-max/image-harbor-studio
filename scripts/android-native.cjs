@@ -269,6 +269,17 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public String getFileChunk(String id, int offset, int length) {
             File f;
+            Uri cu; synchronized (catUris) { cu = catUris.get(id); }
+            if (cu != null) {
+                if (length <= 0) return "";
+                try (android.os.ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(cu, "r");
+                     java.io.FileInputStream in = new java.io.FileInputStream(pfd.getFileDescriptor())) {
+                    in.getChannel().position(offset);
+                    byte[] b = new byte[length]; int got = 0, n;
+                    while (got < length && (n = in.read(b, got, length - got)) > 0) got += n;
+                    return Base64.encodeToString(b, 0, got, Base64.NO_WRAP);
+                } catch (Exception e) { Log.e(TAG, "chunk catalogo fallito " + id, e); return ""; }
+            }
             synchronized (cached) { f = cached.get(id); }
             if (f == null || length <= 0) return "";
             try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
@@ -469,6 +480,7 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void releaseFile(String id) {
             File f;
+            synchronized (catUris) { catUris.remove(id); }
             synchronized (cached) { f = cached.remove(id); }
             if (f != null && !ftpKeep.contains(id)) f.delete();
         }
@@ -494,6 +506,27 @@ public class MainActivity extends BridgeActivity {
             });
         }
 
+        // Reads the card chosen last time straight away (persisted grant): no Android picker.
+        @JavascriptInterface
+        public boolean cardScanSaved() {
+            try {
+                String saved = ftpPrefs().getString(CARD_TREE, "");
+                if (saved.isEmpty()) return false;
+                Uri card = Uri.parse(saved);
+                boolean granted = false;
+                for (android.content.UriPermission p : getContentResolver().getPersistedUriPermissions())
+                    if (p.getUri().equals(card) && p.isReadPermission()) granted = true;
+                if (!granted) return false;
+                try (Cursor c = getContentResolver().query(DocumentsContract.buildChildDocumentsUriUsingTree(card, DocumentsContract.getTreeDocumentId(card)),
+                    new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID}, null, null, null)) {
+                    if (c == null) return false;
+                }
+                camSet("scanning", "");
+                new Thread(() -> camScanCard(card)).start();
+                return true;
+            } catch (Exception e) { Log.i(TAG, "scheda salvata non raggiungibile: " + e.getMessage()); return false; }
+        }
+
         @JavascriptInterface
         public String camStatus() {
             try {
@@ -514,12 +547,22 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
-        public void camImport(String csv) {
+        public void camImport(String csv) { camImportTo(csv, ""); }
+
+        // Lists the photos of a catalog folder inside the import destination and hands them to the grid.
+        @JavascriptInterface
+        public void catOpen(String folder, String skipJson) {
+            new Thread(() -> catOpenNow(folder == null ? "" : folder, skipJson)).start();
+        }
+
+        @JavascriptInterface
+        public void camImportTo(String csv, String folder) {
+            final String sub = folder == null || folder.trim().isEmpty() ? "" : ftpSafe(folder);
             String[] p = csv == null ? new String[0] : csv.split(",");
             int[] idx = new int[p.length]; int n = 0;
             for (String s : p) try { idx[n++] = Integer.parseInt(s.trim()); } catch (Exception ignored) {}
             int[] fin = java.util.Arrays.copyOf(idx, n);
-            new Thread(() -> camImportNow(fin)).start();
+            new Thread(() -> camImportNow(fin, sub)).start();
         }
 
         @JavascriptInterface
@@ -674,13 +717,29 @@ public class MainActivity extends BridgeActivity {
     }
 
     // Reserve the name atomically across concurrent camera sessions; never fall back silently from an inaccessible SD card.
-    private synchronized FtpDestination ftpDestination(String requested) throws Exception {
+    private FtpDestination ftpDestination(String requested) throws Exception { return ftpDestination(requested, ""); }
+
+    // Finds (or creates) a sub-folder of a SAF folder; returns its document id, or null when missing and not created.
+    private String safChildDir(Uri tree, String parentId, String name, boolean create) throws Exception {
+        try (Cursor c = getContentResolver().query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId),
+            new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null)) {
+            if (c == null) throw new java.io.IOException("Cartella non accessibile: selezionala di nuovo");
+            while (c.moveToNext()) if (name.equals(c.getString(1)) && DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2))) return c.getString(0);
+        }
+        if (!create) return null;
+        Uri made = DocumentsContract.createDocument(getContentResolver(), DocumentsContract.buildDocumentUriUsingTree(tree, parentId), DocumentsContract.Document.MIME_TYPE_DIR, name);
+        if (made == null) throw new java.io.IOException("Impossibile creare la cartella del catalogo");
+        return DocumentsContract.getDocumentId(made);
+    }
+
+    private synchronized FtpDestination ftpDestination(String requested, String sub) throws Exception {
         FtpDestination dest = new FtpDestination();
         String saved = ftpPrefs().getString(FTP_TREE_URI, "");
         java.util.Set<String> names = new java.util.HashSet<>();
         if (!saved.isEmpty()) {
             Uri tree = Uri.parse(saved);
             String id = DocumentsContract.getTreeDocumentId(tree);
+            if (!sub.isEmpty()) id = safChildDir(tree, id, sub, true);
             Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id);
             try (Cursor c = getContentResolver().query(children, new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
                 if (c == null) throw new java.io.IOException("Cartella non accessibile: selezionala di nuovo");
@@ -693,7 +752,7 @@ public class MainActivity extends BridgeActivity {
         } else if (android.os.Build.VERSION.SDK_INT >= 29) {
             // Images collection: Files collection refuses Pictures/ on Android 10+ (only Download/Documents allowed).
             Uri collection = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-            String relative = android.os.Environment.DIRECTORY_PICTURES + "/LoMa FTP/";
+            String relative = android.os.Environment.DIRECTORY_PICTURES + "/LoMa FTP/" + (sub.isEmpty() ? "" : sub + "/");
             try (Cursor c = getContentResolver().query(collection, new String[]{android.provider.MediaStore.MediaColumns.DISPLAY_NAME},
                 android.provider.MediaStore.MediaColumns.RELATIVE_PATH + "=?", new String[]{relative}, null)) {
                 if (c == null) throw new java.io.IOException("Impossibile leggere la cartella Immagini");
@@ -711,6 +770,7 @@ public class MainActivity extends BridgeActivity {
             if (dest.uri == null) throw new java.io.IOException("Impossibile salvare in Immagini");
         } else {
             File dir = new File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_PICTURES), "LoMa FTP");
+            if (!sub.isEmpty()) dir = new File(dir, sub);
             if (!dir.isDirectory() && !dir.mkdirs()) throw new java.io.IOException("Impossibile creare la cartella Immagini");
             int k = 0;
             do { dest.name = numberedName(requested, k++); dest.file = new File(dir, dest.name); } while (!dest.file.createNewFile());
@@ -1008,7 +1068,69 @@ public class MainActivity extends BridgeActivity {
     }
 
     // Copies the chosen photos to the receiver destination (same folder as FTP) and hands them to the grid.
-    private void camImportNow(int[] idx) {
+    private final java.util.HashMap<String, Uri> catUris = new java.util.HashMap<>(); // catalog photos read in place
+
+    private void catResult(int count, String error) {
+        runOnUiThread(() -> getBridge().getWebView().evaluateJavascript(
+            "window.__lomaOnCatalog && window.__lomaOnCatalog(" + count + "," + JSONObject.quote(error) + ")", null));
+    }
+
+    private void catAdd(List<JSONObject> out, String name, long size, Uri u) throws Exception {
+        if (size <= 0) try (android.os.ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(u, "r")) { if (pfd != null) size = pfd.getStatSize(); } catch (Exception ignored) {}
+        if (size <= 0) return;
+        String id = "cat" + (++seq);
+        JSONObject o = new JSONObject();
+        o.put("id", id); o.put("name", name); o.put("type", ftpMime(name)); o.put("size", size); o.put("cat", true);
+        synchronized (catUris) { catUris.put(id, u); }
+        out.add(o);
+    }
+
+    private void catOpenNow(String folder, String skipJson) {
+        try {
+            java.util.Set<String> skip = new java.util.HashSet<>();
+            try { JSONArray a = new JSONArray(skipJson == null || skipJson.isEmpty() ? "[]" : skipJson); for (int i = 0; i < a.length(); i++) skip.add(a.getString(i)); } catch (Exception ignored) {}
+            String sub = folder.trim().isEmpty() ? "" : ftpSafe(folder);
+            List<JSONObject> found = new ArrayList<>();
+            android.content.ContentResolver cr = getContentResolver();
+            String saved = ftpPrefs().getString(FTP_TREE_URI, "");
+            if (!saved.isEmpty()) {
+                Uri tree = Uri.parse(saved);
+                String id = DocumentsContract.getTreeDocumentId(tree);
+                if (!sub.isEmpty()) id = safChildDir(tree, id, sub, false);
+                if (id != null) try (Cursor c = cr.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, id), new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE}, null, null, null)) {
+                    if (c == null) throw new java.io.IOException("cartella non accessibile, selezionala di nuovo");
+                    while (c.moveToNext()) {
+                        String name = c.getString(1);
+                        if (name == null || DocumentsContract.Document.MIME_TYPE_DIR.equals(c.getString(2)) || !CAM_IMG.matcher(name).matches() || skip.contains(name)) continue;
+                        catAdd(found, name, c.isNull(3) ? 0 : c.getLong(3), DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0)));
+                    }
+                }
+            } else if (android.os.Build.VERSION.SDK_INT >= 29) {
+                Uri collection = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                String relative = android.os.Environment.DIRECTORY_PICTURES + "/LoMa FTP/" + (sub.isEmpty() ? "" : sub + "/");
+                try (Cursor c = cr.query(collection, new String[]{android.provider.MediaStore.MediaColumns._ID, android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+                    android.provider.MediaStore.MediaColumns.SIZE}, android.provider.MediaStore.MediaColumns.RELATIVE_PATH + "=?", new String[]{relative}, null)) {
+                    if (c == null) throw new java.io.IOException("impossibile leggere la cartella Immagini");
+                    while (c.moveToNext()) {
+                        String name = c.getString(1);
+                        if (name == null || !CAM_IMG.matcher(name).matches() || skip.contains(name)) continue;
+                        catAdd(found, name, c.isNull(2) ? 0 : c.getLong(2), android.content.ContentUris.withAppendedId(collection, c.getLong(0)));
+                    }
+                }
+            } else {
+                File dir = new File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_PICTURES), "LoMa FTP");
+                if (!sub.isEmpty()) dir = new File(dir, sub);
+                File[] list = dir.listFiles();
+                if (list != null) for (File f : list) if (f.isFile() && CAM_IMG.matcher(f.getName()).matches() && !skip.contains(f.getName())) catAdd(found, f.getName(), f.length(), Uri.fromFile(f));
+            }
+            java.util.Collections.sort(found, (a, b) -> a.optString("name").compareTo(b.optString("name")));
+            if (!found.isEmpty()) { synchronized (readyFiles) { readyFiles.addAll(found); } pushToJs(); }
+            catResult(found.size(), "");
+        } catch (Exception e) { Log.e(TAG, "catOpen", e); catResult(0, "Catalogo non leggibile: " + e.getMessage()); }
+    }
+
+    private void camImportNow(int[] idx, String sub) {
         camSet("importing", ""); camDone = 0; camTotal = idx.length;
         int ok = 0; String lastErr = "";
         for (int k : idx) {
@@ -1027,7 +1149,7 @@ public class MainActivity extends BridgeActivity {
                         byte[] b = new byte[1 << 16]; int n; while ((n = in.read(b)) > 0) os.write(b, 0, n);
                     }
                 }
-                dest = ftpDestination(ftpSafe(name));
+                dest = ftpDestination(ftpSafe(name), sub);
                 try (InputStream in = new java.io.FileInputStream(temp); OutputStream os = dest.open()) {
                     byte[] b = new byte[1 << 16]; int n; while ((n = in.read(b)) > 0) os.write(b, 0, n);
                 }

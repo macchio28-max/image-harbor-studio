@@ -36,7 +36,10 @@ import { Button } from "@/components/ui/button";
 import { MailChoice, WEBMAIL_PRESETS, serviceOf, type MailAccount } from "./MailChoice";
 import { CloudHub } from "./CloudHub";
 import { FtpDialog } from "./FtpDialog";
-import { CameraImport, camMeta } from "./CameraImport";
+import { CameraImport, camMeta, takePendingCatalog } from "./CameraImport";
+import { CatalogsDialog } from "./CatalogsDialog";
+import { type Catalog, CATALOG_ROOT_KEY, addToCatalog, loadActiveCatalog, loadCatalogs, replaceCatalog, saveCatalogs, storeActiveCatalog, syncCatalogTags } from "./catalogs";
+import { BookOpen } from "lucide-react";
 import { convertFile } from "./convert";
 import { stripBlob } from "./sanitize";
 import { ContactSheet } from "./ContactSheet";
@@ -496,6 +499,7 @@ export function LomaViewer() {
     const files = Array.from(list ?? []).filter((f) => IMAGE_RE.test(f.name))
       .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     if (!files.length) { notify("Nessuna foto trovata."); return; }
+    setLoadedCatalog(null); // a plain folder/file import is not part of a catalog
     session.forEach((s) => s.thumb && URL.revokeObjectURL(s.thumb));
     const base: CullItem[] = files.map((file, i) => ({ id: `${i}-${file.name}`, file, thumb: null, rating: 0, locked: false, flagged: false }));
     setSession(base);
@@ -565,6 +569,172 @@ export function LomaViewer() {
   };
   const appendRef = useRef(appendFiles);
   appendRef.current = appendFiles;
+
+  // ---------- Catalogs: one reopenable set of imported photos per shoot ----------
+  const [catalogsOpen, setCatalogsOpen] = useState(false);
+  const [camTarget, setCamTarget] = useState<string | null>(null);
+  const [catalogId, setCatalogId] = useState<string | null>(null);
+  const [, bumpCatalogRoot] = useState(0);
+  const catalogRef = useRef<string | null>(null);
+  const catalogOpening = useRef<{ id: string; append: boolean } | null>(null);
+  const hasImg = useRef(false); hasImg.current = !!img;
+  const setLoadedCatalog = (id: string | null) => { catalogRef.current = id; setCatalogId(id); storeActiveCatalog(id); };
+  const catalogBackend = (): "android" | "desktop" | "none" => {
+    const w = window as any;
+    return w.LomaAndroid?.catOpen ? "android" : w.lomaDesktop?.ensureFolder ? "desktop" : "none";
+  };
+  const reopenHint = () => ((window as any).LomaAndroid
+    ? "Per riaprire i cataloghi sul tablet serve la nuova APK."
+    : "La riapertura dei cataloghi funziona nell'app per tablet e nell'app per Mac.");
+  const tagCatalogFile = (file: File, cat: Catalog | null | undefined) => {
+    const rec = cat?.photos.find((p) => p.name === file.name);
+    if (rec) Object.assign(file as any, { lomaExact: true, lomaRating: rec.rating, lomaLocked: rec.locked, lomaFlagged: rec.flagged });
+  };
+  const addCatalogFiles = async (incoming: File[], replace: boolean) => {
+    const files = incoming.filter((f) => IMAGE_RE.test(f.name));
+    if (!files.length) return;
+    const stamp = Date.now();
+    const add: CullItem[] = files.map((file, k) => {
+      const p = file as any;
+      return { id: `cat${stamp}-${k}-${file.name}`, file, thumb: null, rating: p.lomaRating ?? 0, locked: p.lomaLocked === true, flagged: p.lomaFlagged === true };
+    });
+    if (replace) {
+      collectionsRef.current[activeRef.current].forEach((s) => s.thumb?.startsWith("blob:") && URL.revokeObjectURL(s.thumb));
+      setSession(add); setStripOpen(false); setMulti(new Set()); setCurId(add[0]!.id); openFile(add[0]!.file);
+    } else setSession((s) => [...s, ...add]);
+    setView("grid");
+    let next = 0;
+    const worker = async () => {
+      while (next < add.length) {
+        const c = add[next++]!;
+        const exact = (c.file as any).lomaExact === true;
+        const [t, r] = await Promise.all([exact ? Promise.resolve({}) : readCullTags(c.file, { light: true }).catch(() => ({})), readCull(c.file, { light: true }).catch(() => ({}) as Partial<CullItem>)]);
+        setSession((s) => s.map((x) => (x.id === c.id ? { ...x, thumb: (r as any).thumb ?? null, ...t } : x)));
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+  };
+  const openCatalog = async (cat: Catalog, skip: string[] = []) => {
+    const backend = catalogBackend();
+    const w = window as any;
+    if (backend === "none") { sonnerToast.error(reopenHint(), { duration: 8000 }); return; }
+    const append = skip.length > 0;
+    setLoadedCatalog(cat.id);
+    if (backend === "android") {
+      catalogOpening.current = { id: cat.id, append };
+      w.__lomaOnCatalog = (count: number, error: string) => {
+        if (!error && count > 0) return;
+        catalogOpening.current = null;
+        if (append) return;
+        setLoadedCatalog(null);
+        sonnerToast.error(error || `Nessuna foto trovata nella cartella di «${cat.name}». Controlla la cartella di destinazione nella finestra Importa.`, { duration: 8000 });
+      };
+      w.LomaAndroid.catOpen(cat.folder, JSON.stringify(skip));
+      return;
+    }
+    const desk = w.lomaDesktop;
+    const root = localStorage.getItem(CATALOG_ROOT_KEY) || "";
+    const dir = root ? await desk.ensureFolder(root, cat.folder) : "";
+    if (!dir) { if (!append) setLoadedCatalog(null); sonnerToast.error("Cartella dei cataloghi non raggiungibile: sceglila di nuovo dalla finestra Cataloghi.", { duration: 8000 }); return; }
+    const tid = sonnerToast.loading(`Apertura di «${cat.name}»…`);
+    try {
+      const names = ((await desk.listFolder(dir)) as { name: string }[]).filter((f) => !skip.includes(f.name));
+      const files: File[] = [];
+      for (const f of names) {
+        const file = new File([(await desk.readFolderFile(dir, f.name)) as BlobPart], f.name);
+        tagCatalogFile(file, cat);
+        files.push(file);
+        sonnerToast.loading(`Apertura di «${cat.name}» ${files.length}/${names.length}`, { id: tid });
+      }
+      sonnerToast.dismiss(tid);
+      if (!files.length) { if (!append) { setLoadedCatalog(null); sonnerToast.error(`Nessuna foto trovata nella cartella di «${cat.name}».`, { duration: 8000 }); } return; }
+      await addCatalogFiles(files, !append);
+    } catch (e) {
+      sonnerToast.dismiss(tid);
+      if (!append) setLoadedCatalog(null);
+      sonnerToast.error(`Catalogo non leggibile: ${e instanceof Error ? e.message : "errore"}`, { duration: 8000 });
+    }
+  };
+  // Photos arriving from an import (kind "import") or from a reopened catalog (kind "open").
+  const catalogIncoming = async (files: File[], kind: "import" | "open") => {
+    if (kind === "open") { const o = catalogOpening.current; catalogOpening.current = null; return addCatalogFiles(files, !o?.append); }
+    const target = takePendingCatalog();
+    const list = loadCatalogs();
+    let cat = list.find((c) => c.id === target) ?? null;
+    if (cat) {
+      files.forEach((f) => { (f as any).lomaExact = true; });
+      cat = addToCatalog(cat, files.map((f) => {
+        const p = f as any;
+        return { name: f.name, orig: p.lomaOrig ?? f.name, size: p.lomaSrcSize ?? f.size, rating: p.lomaRating ?? 0, locked: p.lomaLocked === true, flagged: false };
+      }), Date.now());
+      saveCatalogs(replaceCatalog(list, cat));
+    }
+    const same = !!cat && catalogRef.current === cat.id && collectionsRef.current[activeRef.current].length > 0;
+    setLoadedCatalog(cat?.id ?? null);
+    sonnerToast.success(cat ? `${files.length} foto importate in «${cat.name}»` : `${files.length} foto importate`, { duration: QUICK_MS });
+    const adding = addCatalogFiles(files, !same);
+    // Catalog reopened by importing into it after a restart: bring back the photos imported earlier too.
+    if (cat && !same && cat.photos.length > files.length && catalogBackend() !== "none") void openCatalog(cat, files.map((f) => f.name));
+    await adding;
+  };
+  const catalogIncomingRef = useRef(catalogIncoming); catalogIncomingRef.current = catalogIncoming;
+  const openCatalogRef = useRef(openCatalog); openCatalogRef.current = openCatalog;
+  // Import from the web/desktop dialog: on the Mac the chosen photos are copied into the catalog folder.
+  const importToCatalog = async (files: File[], id: string) => {
+    const desk = (window as any).lomaDesktop;
+    const cat = loadCatalogs().find((c) => c.id === id);
+    let out = files;
+    if (cat && desk?.ensureFolder && desk.saveToFolder) {
+      let root = localStorage.getItem(CATALOG_ROOT_KEY) || "";
+      if (!root) {
+        root = await desk.pickFolder("Scegli la cartella dove tenere i cataloghi");
+        if (!root) { takePendingCatalog(); notify("Importazione annullata: serve una cartella per i cataloghi."); return; }
+        localStorage.setItem(CATALOG_ROOT_KEY, root);
+      }
+      const dir = await desk.ensureFolder(root, cat.folder);
+      if (!dir) { takePendingCatalog(); sonnerToast.error("Cartella dei cataloghi non raggiungibile: sceglila di nuovo dalla finestra Cataloghi.", { duration: 8000 }); return; }
+      const tid = sonnerToast.loading(`Copia nel catalogo 0/${files.length}`);
+      out = [];
+      for (const f of files) {
+        const r = await desk.saveToFolder(dir, f.name, f).catch(() => null);
+        if (r?.ok) {
+          const name = String(r.path).split(/[\\/]/).pop() || f.name;
+          const nf = name === f.name ? f : new File([f], name, { type: f.type });
+          const p = f as any;
+          Object.assign(nf as any, { lomaLocked: p.lomaLocked, lomaRating: p.lomaRating, lomaOrig: p.lomaOrig, lomaSrcSize: p.lomaSrcSize });
+          out.push(nf);
+        }
+        sonnerToast.loading(`Copia nel catalogo ${out.length}/${files.length}`, { id: tid });
+      }
+      sonnerToast.dismiss(tid);
+      if (out.length < files.length) sonnerToast.error(`${files.length - out.length} foto non copiate nel catalogo`, { duration: 8000 });
+      if (!out.length) { takePendingCatalog(); return; }
+    }
+    await catalogIncoming(out, "import");
+  };
+  // Stars, lock and flag changed in the grid are stored in the open catalog.
+  useEffect(() => {
+    if (!catalogId) return;
+    const t = setTimeout(() => {
+      const list = loadCatalogs();
+      const cat = list.find((c) => c.id === catalogId);
+      if (!cat) return;
+      const next = syncCatalogTags(cat, session.map((s) => ({ name: s.file.name, rating: s.rating, locked: s.locked, flagged: s.flagged })));
+      if (next !== cat) saveCatalogs(replaceCatalog(list, next));
+    }, 500);
+    return () => clearTimeout(t);
+  }, [session, catalogId]);
+  // The catalog that was open comes back after the app is closed or killed in the background.
+  useEffect(() => {
+    const id = loadActiveCatalog();
+    if (!id || catalogBackend() === "none") return;
+    const t = setTimeout(() => {
+      if (collectionsRef.current.A.length || collectionsRef.current.B.length || hasImg.current) return;
+      const cat = loadCatalogs().find((c) => c.id === id);
+      if (cat?.photos.length) void openCatalogRef.current(cat);
+    }, 1500);
+    return () => clearTimeout(t);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     const D = typeof window !== "undefined" ? (window as any).lomaDesktop?.ftp : undefined;
     const A = typeof window !== "undefined" ? (window as any) : undefined;
@@ -633,11 +803,13 @@ export function LomaViewer() {
     const receive = async (raw: unknown) => {
       try {
         if (!raw) return;
-        const list = (typeof raw === "string" ? JSON.parse(raw) : raw) as { id?: string; name: string; type?: string; size?: number; data?: string; ftp?: boolean; cam?: boolean; orig?: string; locked?: boolean }[] | null;
+        const list = (typeof raw === "string" ? JSON.parse(raw) : raw) as { id?: string; name: string; type?: string; size?: number; data?: string; ftp?: boolean; cam?: boolean; cat?: boolean; orig?: string; locked?: boolean }[] | null;
         if (!Array.isArray(list) || list.length === 0) return;
         console.info("[LomaAndroid] ricevuti", list.length, "file", list.map((f) => f.name));
         const viaFtp = list.some((f) => f.ftp || f.cam);
-        const tid = sonnerToast.loading(viaFtp ? "Ricezione foto FTP..." : list.length === 1 ? "Caricamento immagine da Galleria..." : `Caricamento ${list.length} immagini...`);
+        const viaCat = list.some((f) => f.cam || f.cat);
+        const openingCat = viaCat ? loadCatalogs().find((c) => c.id === catalogOpening.current?.id) : null;
+        const tid = sonnerToast.loading(viaCat ? `Caricamento foto 0/${list.length}…` : viaFtp ? "Ricezione foto FTP..." : list.length === 1 ? "Caricamento immagine da Galleria..." : `Caricamento ${list.length} immagini...`);
         const b64 = (s: string) => {
           const bin = atob(s);
           const bytes = new Uint8Array(bin.length);
@@ -659,13 +831,16 @@ export function LomaViewer() {
               if (parts.length % 8 === 0) await new Promise((r) => setTimeout(r, 0));
             }
             const nf = new File(parts as BlobPart[], f.name || "condivisa.jpg", { type: f.type || "" });
-            if (f.cam) { const m = camMeta().get(f.orig || f.name); (nf as any).lomaLocked = !!(f.locked || m?.locked); (nf as any).lomaRating = m?.rating ?? 0; }
+            if (f.cam) { const m = camMeta().get(f.orig || f.name); Object.assign(nf as any, { lomaLocked: !!(f.locked || m?.locked), lomaRating: m?.rating ?? 0, lomaOrig: f.orig || f.name, lomaSrcSize: m?.size ?? f.size }); }
+            if (f.cat) tagCatalogFile(nf, openingCat);
             files.push(nf);
+            if (viaCat) sonnerToast.loading(`Caricamento foto ${files.length}/${list.length}…`, { id: tid });
             try { bridge.releaseFile?.(f.id); } catch { /* ignore */ }
           } catch (e) { console.warn("shared file read failed", e); }
         }
         sonnerToast.dismiss(tid);
-        if (files.length === 0) return;
+        if (files.length === 0) { if (viaCat) { takePendingCatalog(); catalogOpening.current = null; } return; }
+        if (viaCat) { await catalogIncomingRef.current(files, list.some((f) => f.cam) ? "import" : "open"); return; }
         if (files.length === 1 && files[0] && !viaFtp) await openRef.current(files[0]);
         else {
           const dt = new DataTransfer();
@@ -1081,6 +1256,7 @@ export function LomaViewer() {
     loadGeneration.current.A++; loadGeneration.current.B++;
     if (other?.img?.url.startsWith("blob:")) URL.revokeObjectURL(other.img.url);
     if (img?.url?.startsWith("blob:")) URL.revokeObjectURL(img.url);
+    setLoadedCatalog(null);
     setMulti(new Set()); setCollections({ A: [], B: [] }); activeRef.current = "A";
     setImg(null); setCurId(null); setView("loupe"); setCompare(false); setOther(null); setActive("A");
     setAdjust(defaultAdjust); setCrop(null); setSel(null); setScale(1); setOff({ x: 0, y: 0 }); setHist(null);
@@ -1754,7 +1930,8 @@ export function LomaViewer() {
         <Group last>
           {touch ? (
             <>
-            <Tool icon={<Camera className="text-primary" />} label="Importa" tip="Importa da fotocamera USB o scheda SD: solo lucchettate, con stelle o tutte" onClick={() => setCamOpen(true)} />
+            <Tool icon={<Camera className="text-primary" />} label="Importa" tip="Importa da fotocamera USB o scheda SD: solo lucchettate, con stelle o tutte" onClick={() => { setCamTarget(catalogRef.current); setCamOpen(true); }} />
+            <Tool icon={<BookOpen className="text-primary" />} label="Cataloghi" tip="Cataloghi: riapri una sessione di scatti o aggiungi altre foto" active={!!catalogId} onClick={() => setCatalogsOpen(true)} />
             <Tool icon={<Server className={ftpRunning ? "animate-pulse text-primary" : "text-primary"} />} label="FTP" tip="FTP: ricevi dalla fotocamera, importa e carica" onClick={() => setFtpOpen(true)} />
             <Tool icon={<Cloud className="text-primary" />} label="Hub" tip="Cloud Hub" onClick={() => setCloudHub("upload")} />
             <Tool icon={<B.DriveIcon />} label="Drive" onClick={() => openAI("Google Drive", "https://drive.google.com/", "com.google.android.apps.docs")} />
@@ -1765,7 +1942,8 @@ export function LomaViewer() {
             </>
           ) : (
             <>
-            <Tool icon={<Camera className="text-primary" />} label="Importa" tip="Importa da fotocamera USB o scheda SD: solo lucchettate, con stelle o tutte" onClick={() => setCamOpen(true)} />
+            <Tool icon={<Camera className="text-primary" />} label="Importa" tip="Importa da fotocamera USB o scheda SD: solo lucchettate, con stelle o tutte" onClick={() => { setCamTarget(catalogRef.current); setCamOpen(true); }} />
+            <Tool icon={<BookOpen className="text-primary" />} label="Cataloghi" tip="Cataloghi: riapri una sessione di scatti o aggiungi altre foto" active={!!catalogId} onClick={() => setCatalogsOpen(true)} />
             <Tool icon={<Server className={ftpRunning ? "animate-pulse text-primary" : "text-primary"} />} label="FTP" tip="FTP: ricevi dalla fotocamera, importa e carica" onClick={() => setFtpOpen(true)} />
             <Tool icon={<Cloud className="text-primary" />} label="Hub" tip="Cloud Hub: carica / importa nelle cartelle Drive" onClick={() => setCloudHub("upload")} />
             <Tool icon={<B.DriveIcon />} label="Drive" tip="Copia rapida nella cartella Drive del computer" onClick={() => uploadCloud("Google Drive", "https://drive.google.com/drive/my-drive")} />
@@ -1936,7 +2114,14 @@ export function LomaViewer() {
       {printSrc && <PrintDialog src={printSrc} onClose={() => { URL.revokeObjectURL(printSrc); setPrintSrc(null); }} />}
       {topazOpen && <TopazSettings onClose={() => setTopazOpen(false)} />}
       {mailAsk && <MailChoice onClose={() => setMailAsk(false)} onPick={(a) => { setMailAsk(false); mail(a); }} />}
-      {camOpen && <CameraImport onClose={() => setCamOpen(false)} onImportFiles={(fs) => { const dt = new DataTransfer(); fs.forEach((f) => dt.items.add(f)); importRef.current(dt.files); }} />}
+      {camOpen && <CameraImport initialCatalog={camTarget} onClose={() => setCamOpen(false)} onImportFiles={(fs, id) => { void importToCatalog(fs, id); }} />}
+      {catalogsOpen && <CatalogsDialog current={catalogId} canReopen={catalogBackend() !== "none"} reopenHint={reopenHint()}
+        root={catalogBackend() === "desktop" ? localStorage.getItem(CATALOG_ROOT_KEY) || "" : undefined}
+        onChangeRoot={catalogBackend() === "desktop" ? async () => { const r = await (window as any).lomaDesktop.pickFolder("Scegli la cartella dove tenere i cataloghi"); if (r) { localStorage.setItem(CATALOG_ROOT_KEY, r); bumpCatalogRoot((n) => n + 1); } } : undefined}
+        onOpen={(c) => { setCatalogsOpen(false); void openCatalog(c); }}
+        onImportInto={(id) => { setCatalogsOpen(false); setCamTarget(id); setCamOpen(true); }}
+        onRemoved={(id) => { if (catalogRef.current === id) setLoadedCatalog(null); }}
+        onClose={() => setCatalogsOpen(false)} />}
       {ftpOpen && (
         <FtpDialog onClose={() => setFtpOpen(false)} running={ftpRunning} setRunning={setFtpRunning}
           onReceived={(fs) => appendRef.current(fs)}

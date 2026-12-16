@@ -15,8 +15,14 @@ describe("pickForImport", () => {
   it("Lucchettate o con stelle selects locked or rated photos", () => {
     expect([...pickForImport(items, "lockedOrStars")]).toEqual(["a", "b", "d"]);
   });
-  it("Lucchettate o con stelle respects the minimum stars", () => {
+  it("the star filter is exact: 1 star does not include 3 stars", () => {
+    expect([...pickForImport(items, "lockedOrStars", 1)]).toEqual(["a", "d"]);
     expect([...pickForImport(items, "lockedOrStars", 3)]).toEqual(["a", "b"]);
+  });
+  it("Solo con stelle shows only photos with exactly the chosen stars", () => {
+    expect([...pickForImport(items, "stars", 3)]).toEqual(["b"]);
+    expect([...pickForImport(items, "stars", 2)]).toEqual([]);
+    expect([...pickForImport(items, "stars", 0)]).toEqual(["b", "d"]);
   });
   it("Cartella intera selects everything", () => {
     expect(pickForImport(items, "all").size).toBe(4);
@@ -36,6 +42,11 @@ describe("pickNew (già importate)", () => {
   });
   it("re-selects them when the switch is off", () => {
     expect(pickNew(list, "locked", 1, "7D", done, false).size).toBe(3);
+  });
+  it("photos already in the chosen catalog are not offered again", () => {
+    const inCat = (i: { name: string }) => i.name === "B.CR2";
+    expect([...pickNew(list, "locked", 0, "R6", new Set(), true, inCat)]).toEqual(["1", "3"]);
+    expect(pickNew(list, "locked", 0, "R6", new Set(), false, inCat).size).toBe(3);
   });
   it("a different camera is not considered imported", () => {
     expect(pickNew(list, "locked", 1, "R6", done, true).size).toBe(3);

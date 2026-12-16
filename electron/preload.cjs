@@ -36,6 +36,7 @@ contextBridge.exposeInMainWorld("lomaDesktop", {
   getDbxToken: (k) => ipcRenderer.invoke("loma:getDbxToken", k),
   hasDbxToken: () => ipcRenderer.invoke("loma:hasDbxToken"),
   signOutDbx: () => ipcRenderer.invoke("loma:signOutDbx"),
+  ensureFolder: (root, name) => ipcRenderer.invoke("loma:ensureFolder", root, name),
   listFolder: (dir) => ipcRenderer.invoke("loma:listFolder", dir),
   readFolderFile: (dir, name) => ipcRenderer.invoke("loma:readFolderFile", dir, name),
   showInFolder: (p) => ipcRenderer.invoke("loma:showInFolder", p),

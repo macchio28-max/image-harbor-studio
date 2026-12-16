@@ -17,3 +17,6 @@
 - [ ] Verify real persisted SAF grants and camera transfers on installed APK — requires Android device/microSD, unavailable here.
 - [x] APK live bridge: URL remoto image-harbor-studio, aggiornamento a caldo all avvio/ripresa e da interfaccia
 - [x] Add “Cambia cartella” in Android camera import using the existing persistent native picker; verified with 16 tests and tablet/phone browser simulation; thumbnail and MediaStore fixes retained for the next automated APK.
+- [x] Catalogs per shoot: exact-star import filter, only classified photos listed, catalog sub-folders, reopen/auto-restore, incremental imports showing only new photos; verified with 83 tests, Java compilation and a simulated Android bridge in the browser.
+- [ ] Verify catalogs on the installed APK (USB camera, saved card without picker, microSD folders, reopening large RAW catalogs) and on the Mac DMG — requires the devices.
+

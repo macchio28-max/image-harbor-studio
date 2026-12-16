@@ -133,6 +133,8 @@ export async function readCullTags(file: File, opts: { light?: boolean } = {}): 
   } catch { /* unreadable */ }
   // Camera/card import marks protection (PTP ProtectionStatus / read-only) and stars on the File.
   const pre = file as any;
+  // Catalog photos: the stars / lock / flag stored in the catalog win over the ones written in the file.
+  if (pre.lomaExact === true) return { rating: pre.lomaRating ?? 0, locked: pre.lomaLocked === true, flagged: pre.lomaFlagged === true };
   if (typeof pre.lomaRating === "number") rating = Math.max(rating, pre.lomaRating);
   locked = pre.lomaLocked === true || (await fileReadOnly(file));
   return { rating, locked, flagged };

@@ -351,6 +351,15 @@ ipcMain.handle("loma:saveToFolder", (_e, dir, name, src) => {
     return { ok: true, path: dest };
   } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
 });
+// Catalogs: creates (if needed) the catalog sub-folder inside the catalogs folder chosen by the user.
+ipcMain.handle("loma:ensureFolder", (_e, root, name) => {
+  try {
+    if (!root || !fs.existsSync(root)) return "";
+    const dir = path.join(root, path.basename(String(name || "")));
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  } catch { return ""; }
+});
 const LIST_RE = /\.(dng|cr2|cr3|nef|arw|rw2|orf|raf|tiff?|psd|psb|heic|heif|jpe?g|png|webp|avif|gif|bmp)$/i;
 ipcMain.handle("loma:listFolder", (_e, dir) => {
   try {

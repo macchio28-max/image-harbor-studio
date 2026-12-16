@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Camera, HardDrive, Lock, Star, X, Check, ImageOff, Loader2, FolderOpen } from "lucide-react";
+import { Camera, HardDrive, Lock, Star, X, Check, ImageOff, Loader2, FolderOpen, BookOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { IMAGE_RE, readCullTags, scanCullBytes } from "./culling";
-import { IMPORT_MODE_KEY, IMPORT_STARS_KEY, MODE_LABELS, loadMode, type ImportMode, importId, loadImported, rememberImported, loadSkipImported, pickNew, SKIP_IMPORTED_KEY } from "./camera-import";
+import { IMPORT_MODE_KEY, IMPORT_STARS_KEY, MODE_LABELS, loadMode, loadStars, type ImportMode, importId, loadImported, rememberImported, loadSkipImported, newForImport, SKIP_IMPORTED_KEY } from "./camera-import";
+import { defaultCatalogName, ensureCatalog, inCatalog, loadCatalogs, saveCatalogs } from "./catalogs";
 
 type Item = { key: string; idx: number; name: string; size: number; locked: boolean; rating: number; thumb: string | null; file?: File; slot?: number | undefined };
 type Status = { state: string; error: string; source: string; done: number; total: number; count: number; slots?: string[] };
@@ -10,7 +11,7 @@ type Status = { state: string; error: string; source: string; done: number; tota
 const b64bytes = (s: string) => { const bin = atob(s); const u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u; };
 
 /** Android meta map read by the shared-file receiver: original name → stars/lock chosen at import. */
-export const camMeta = (): Map<string, { locked: boolean; rating: number }> => {
+export const camMeta = (): Map<string, { locked: boolean; rating: number; size: number }> => {
   const w = window as any;
   if (!w.__lomaCamMeta) w.__lomaCamMeta = new Map();
   return w.__lomaCamMeta;
@@ -24,11 +25,27 @@ async function thumbFromHead(head: Uint8Array): Promise<string | null> {
   } catch { return null; }
 }
 
-export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; onImportFiles: (f: File[]) => void }) {
+/** Catalog the photos being imported right now belong to (read when they arrive in the viewer). */
+let pendingCatalog: string | null = null;
+export const takePendingCatalog = () => { const c = pendingCatalog; pendingCatalog = null; return c; };
+
+const MODE_HINTS: Record<ImportMode, string> = {
+  locked: "Solo le foto protette col lucchetto in macchina.",
+  lockedOrStars: "Protette oppure con le stelle che scegli.",
+  stars: "Solo le foto con esattamente le stelle che scegli.",
+  all: "Tutte le foto della scheda.",
+};
+const NEW_CATALOG = "\u0000new";
+
+export function CameraImport({ onClose, onImportFiles, initialCatalog }: { onClose: () => void; onImportFiles: (f: File[], catalogId: string) => void; initialCatalog?: string | null }) {
   const bridge = (window as any).LomaAndroid;
   const native = !!bridge?.camScan;
   const [mode, setMode] = useState<ImportMode | null>(loadMode);
-  const [minStars, setMinStars] = useState(() => Number(localStorage.getItem(IMPORT_STARS_KEY)) || 1);
+  const [stars, setStars] = useState(loadStars);
+  const [catalogs, setCatalogs] = useState(loadCatalogs);
+  const [catId, setCatId] = useState(() => (initialCatalog && loadCatalogs().some((c) => c.id === initialCatalog) ? initialCatalog : NEW_CATALOG));
+  const [newName, setNewName] = useState(() => defaultCatalogName(new Date()));
+  const catalog = catId === NEW_CATALOG ? null : catalogs.find((c) => c.id === catId) ?? null;
   const [items, setItems] = useState<Item[]>([]);
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [status, setStatus] = useState<Status>({ state: "idle", error: "", source: "", done: 0, total: 0, count: 0 });
@@ -44,14 +61,17 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
   const dirInput = useRef<HTMLInputElement>(null);
 
   const chooseMode = (m: ImportMode) => { setMode(m); touched.current = false; localStorage.setItem(IMPORT_MODE_KEY, m); };
-  const chooseStars = (n: number) => { setMinStars(n); touched.current = false; localStorage.setItem(IMPORT_STARS_KEY, String(n)); };
+  const chooseStars = (n: number) => { setStars(n); touched.current = false; localStorage.setItem(IMPORT_STARS_KEY, String(n)); };
+  const chooseCatalog = (id: string) => { setCatId(id); touched.current = false; };
 
   // Re-apply the filter whenever the list or filter changes (until the user hand-edits the selection).
   const slots = status.slots ?? [];
-  const shown = useMemo(() => (slot && slots.length > 1 ? items.filter((i) => i.slot === slot) : items), [items, slot, slots.length]);
-  const isDone = (i: Item) => imported.has(importId(status.source, i));
-  const doneCount = useMemo(() => shown.filter((i) => imported.has(importId(status.source, i))).length, [shown, imported, status.source]);
-  useEffect(() => { if (mode && !touched.current) setSel(pickNew(shown, mode, minStars, status.source, imported, skipDone)); }, [shown, mode, minStars, skipDone, imported, status.source]);
+  const onCard = useMemo(() => (slot && slots.length > 1 ? items.filter((i) => i.slot === slot) : items), [items, slot, slots.length]);
+  const isDone = (i: Item) => imported.has(importId(status.source, i)) || inCatalog(catalog, i);
+  const doneCount = useMemo(() => onCard.filter((i) => imported.has(importId(status.source, i)) || inCatalog(catalog, i)).length, [onCard, imported, status.source, catalog]);
+  // Only the photos that match the filter (and are new for this catalog) are listed: the rest of the card stays out of sight.
+  const shown = useMemo(() => (mode ? newForImport(onCard, mode, stars, status.source, imported, skipDone, (i) => inCatalog(catalog, i)) : []), [onCard, mode, stars, status.source, imported, skipDone, catalog]);
+  useEffect(() => { if (mode && !touched.current) setSel(new Set(shown.map((i) => i.key))); }, [shown, mode]);
   const chooseSlot = (n: number) => { setSlot(n); touched.current = false; };
   const toggleSkip = () => { const v = !skipDone; setSkipDone(v); touched.current = false; localStorage.setItem(SKIP_IMPORTED_KEY, v ? "1" : "0"); };
   useEffect(() => () => { items.forEach((i) => i.thumb && URL.revokeObjectURL(i.thumb)); }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -109,8 +129,14 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
     const r = bridge.camScan();
     if (r === "none") setStatus((s) => ({ ...s, state: "error", error: "Nessuna fotocamera USB trovata. Collegala, accendila e imposta la modalità PC/PTP." }));
   };
-  const pickCard = () => {
-    if (native) { reset(); bridge.cardPick(); return; }
+  const pickCard = (forcePicker = false) => {
+    if (native) {
+      reset();
+      // Card already authorised: read it straight away, without Android's folder picker.
+      if (!forcePicker && bridge.cardScanSaved?.()) return;
+      bridge.cardPick();
+      return;
+    }
     dirInput.current?.click();
   };
   const changeFolder = () => {
@@ -141,22 +167,30 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
   const chosen = useMemo(() => shown.filter((i) => sel.has(i.key)), [shown, sel]);
   const doImport = () => {
     if (!chosen.length) return;
+    let target = catalog;
+    if (!target) {
+      const made = ensureCatalog(loadCatalogs(), newName, Date.now());
+      saveCatalogs(made.list); setCatalogs(made.list); setCatId(made.catalog.id);
+      target = made.catalog;
+    }
+    pendingCatalog = target.id;
     setImported(rememberImported(status.source, chosen));
     if (native) {
       const meta = camMeta();
-      chosen.forEach((i) => meta.set(i.name, { locked: i.locked, rating: i.rating }));
-      bridge.camImport(chosen.map((i) => i.idx).join(","));
+      chosen.forEach((i) => meta.set(i.name, { locked: i.locked, rating: i.rating, size: i.size }));
+      const csv = chosen.map((i) => i.idx).join(",");
+      if (bridge.camImportTo) bridge.camImportTo(csv, target.folder); else bridge.camImport(csv);
       return;
     }
-    const files = chosen.map((i) => { const f = i.file!; (f as any).lomaLocked = i.locked; (f as any).lomaRating = i.rating; return f; });
-    onImportFiles(files);
+    const files = chosen.map((i) => { const f = i.file!; (f as any).lomaLocked = i.locked; (f as any).lomaRating = i.rating; (f as any).lomaOrig = i.name; (f as any).lomaSrcSize = i.size; return f; });
+    onImportFiles(files, target.id);
     onClose();
   };
   useEffect(() => { if (status.state === "imported") onClose(); }, [status.state]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const toggle = (k: string) => { touched.current = true; setSel((s) => { const n = new Set(s); if (n.has(k)) n.delete(k); else n.add(k); return n; }); };
   const busy = status.state === "scanning" || status.state === "permission" || status.state === "importing";
-  const locked = shown.filter((i) => i.locked).length, rated = shown.filter((i) => i.rating > 0).length;
+  const locked = onCard.filter((i) => i.locked).length, rated = onCard.filter((i) => i.rating > 0).length;
   const chip = (a: boolean) => `rounded px-2.5 py-1 text-xs whitespace-nowrap ${a ? "bg-primary text-primary-foreground" : "bg-secondary text-secondary-foreground hover:bg-accent"}`;
 
   return (
@@ -171,11 +205,11 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
         {!mode ? (
           <div className="space-y-3 p-5">
             <p className="text-sm">Quale filtro vuoi già pronto ogni volta che importi? Potrai cambiarlo quando vuoi.</p>
-            <div className="grid gap-2 sm:grid-cols-3">
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
               {(Object.keys(MODE_LABELS) as ImportMode[]).map((m) => (
                 <button key={m} onClick={() => chooseMode(m)} className="rounded-lg border border-border bg-secondary p-4 text-left hover:border-primary">
                   <div className="text-sm font-medium">{MODE_LABELS[m]}</div>
-                  <div className="mt-1 text-xs text-muted-foreground">{m === "locked" ? "Solo le foto protette col lucchetto in macchina." : m === "lockedOrStars" ? "Protette oppure con almeno una stella." : "Tutte le foto della scheda."}</div>
+                  <div className="mt-1 text-xs text-muted-foreground">{MODE_HINTS[m]}</div>
                 </button>
               ))}
             </div>
@@ -184,15 +218,27 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
           <>
             <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2">
               {native && <Button size="sm" onClick={scanUsb} disabled={busy}><Camera className="mr-1 h-4 w-4" />Fotocamera USB</Button>}
-              <Button size="sm" variant="secondary" onClick={pickCard} disabled={busy}><HardDrive className="mr-1 h-4 w-4" />Scheda SD / lettore</Button>
+              <Button size="sm" variant="secondary" onClick={() => pickCard()} disabled={busy}><HardDrive className="mr-1 h-4 w-4" />Scheda SD / lettore</Button>
+              {native && bridge.cardScanSaved && <button className={chip(false)} disabled={busy} onClick={() => pickCard(true)}>Cambia scheda</button>}
               <input ref={dirInput} type="file" multiple className="hidden" {...({ webkitdirectory: "" } as any)} onChange={(e) => { loadFolder(e.target.files); e.target.value = ""; }} />
               <span className="mx-1 h-4 w-px bg-border" />
               {(Object.keys(MODE_LABELS) as ImportMode[]).map((m) => <button key={m} className={chip(mode === m)} onClick={() => chooseMode(m)}>{MODE_LABELS[m]}</button>)}
-              {mode === "lockedOrStars" && (
-                <span className="flex items-center gap-1 text-xs text-muted-foreground">almeno
-                  {[1, 2, 3, 4, 5].map((n) => <button key={n} className={chip(minStars === n)} onClick={() => chooseStars(n)}>{n}★</button>)}
+              {(mode === "lockedOrStars" || mode === "stars") && (
+                <span className="flex items-center gap-1 text-xs text-muted-foreground">stelle esatte
+                  <button className={chip(stars === 0)} aria-pressed={stars === 0} onClick={() => chooseStars(0)}>Qualsiasi</button>
+                  {[1, 2, 3, 4, 5].map((n) => <button key={n} className={chip(stars === n)} aria-pressed={stars === n} aria-label={`Esattamente ${n} stelle`} onClick={() => chooseStars(n)}>{n}★</button>)}
                 </span>
               )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2 text-xs">
+              <BookOpen className="h-4 w-4 shrink-0 text-primary" />
+              <label htmlFor="cam-catalog" className="text-muted-foreground">Catalogo:</label>
+              <select id="cam-catalog" value={catId} onChange={(e) => chooseCatalog(e.target.value)} disabled={busy} className="h-8 max-w-[60vw] rounded border border-border bg-background px-2 text-xs text-foreground">
+                {catalogs.map((c) => <option key={c.id} value={c.id}>{c.name} · {c.photos.length} foto</option>)}
+                <option value={NEW_CATALOG}>Nuovo catalogo…</option>
+              </select>
+              {catId === NEW_CATALOG && <input aria-label="Nome del nuovo catalogo" value={newName} onChange={(e) => setNewName(e.target.value)} disabled={busy} maxLength={80} placeholder="Nome del catalogo" className="h-8 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs text-foreground sm:max-w-xs" />}
+              {catalog && <span className="text-muted-foreground">Le foto già presenti in questo catalogo non vengono riproposte.</span>}
             </div>
             {(slots.length > 1 || items.length > 0) && <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-2 text-xs">
               {slots.length > 1 && <>
@@ -209,7 +255,7 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
             </div>}
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2 text-xs text-muted-foreground">
               {status.source && <span className="text-foreground">{status.source}</span>}
-              {items.length > 0 && <span>{shown.length} foto · <Lock className="inline h-3 w-3" /> {locked} · <Star className="inline h-3 w-3" /> {rated}</span>}
+              {items.length > 0 && <span>{onCard.length} foto sulla scheda · <Lock className="inline h-3 w-3" /> {locked} · <Star className="inline h-3 w-3" /> {rated}</span>}
               {busy && <span className="flex items-center gap-1 text-primary"><Loader2 className="h-3 w-3 animate-spin" />
                 {status.state === "permission" ? "Consenti l'accesso alla fotocamera nella finestra di Android…" : status.state === "importing" ? `Importazione ${status.done}/${status.total}…` : `Lettura ${status.done}${status.total ? "/" + status.total : ""}…`}</span>}
               {status.error && <span className="text-destructive">{status.error}</span>}
@@ -236,6 +282,7 @@ export function CameraImport({ onClose, onImportFiles }: { onClose: () => void; 
                   </div>
                 </button>
               ))}
+              {items.length > 0 && !shown.length && !busy && <div className="col-span-full py-10 text-center text-sm text-muted-foreground">{doneCount > 0 && skipDone ? "Nessuna foto nuova con questo filtro: quelle classificate sono già state importate." : "Nessuna foto corrisponde a questo filtro."}</div>}
               {!items.length && !busy && <div className="col-span-full py-10 text-center text-sm text-muted-foreground">{native ? "Collega la fotocamera (USB) oppure scegli la scheda SD / il lettore." : "Scegli la cartella della scheda SD (di solito DCIM)."}</div>}
             </div>
             </div>
