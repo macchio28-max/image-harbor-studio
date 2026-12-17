@@ -533,7 +533,9 @@ public class MainActivity extends BridgeActivity {
                 JSONObject o = new JSONObject();
                 int n; synchronized (camItems) { n = camItems.size(); }
                 o.put("state", camState); o.put("error", camError); o.put("source", camSource);
+                int listed; synchronized (camList) { listed = camList.size(); }
                 o.put("done", camDone); o.put("total", camTotal); o.put("count", n);
+                o.put("listed", listed); o.put("listing", camListing); o.put("staged", camStaged);
                 JSONArray sl = new JSONArray(); synchronized (camSlots) { for (String x : camSlots) sl.put(x); } o.put("slots", sl);
                 return o.toString();
             } catch (Exception e) { return "{}"; }
@@ -545,6 +547,29 @@ public class MainActivity extends BridgeActivity {
             synchronized (camItems) { for (int i = Math.max(0, from); i < camItems.size() && out.length() < 40; i++) out.put(camItems.get(i)); }
             return out.toString();
         }
+
+        // Staged ingest: the scan only lists the photos (name, size, shot time, lock) and the web side asks which ones to read, newest first.
+        @JavascriptInterface
+        public void camStagedMode(boolean on) { camStaged = on; }
+
+        @JavascriptInterface
+        public String camList(int from) {
+            JSONArray out = new JSONArray();
+            synchronized (camList) { for (int i = Math.max(0, from); i < camList.size() && out.length() < 1000; i++) out.put(camList.get(i)); }
+            return out.toString();
+        }
+
+        @JavascriptInterface
+        public void camAnalyse(String csv) {
+            if (!camState.equals("ready")) return;
+            final int[] idx = camIdx(csv);
+            if (idx.length == 0) return;
+            camHalt = false; camSet("scanning", "");
+            new Thread(() -> camAnalyseNow(idx)).start();
+        }
+
+        @JavascriptInterface
+        public void camStop() { camHalt = true; }
 
         @JavascriptInterface
         public void camImport(String csv) { camImportTo(csv, ""); }
@@ -558,10 +583,7 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void camImportTo(String csv, String folder) {
             final String sub = folder == null || folder.trim().isEmpty() ? "" : ftpSafe(folder);
-            String[] p = csv == null ? new String[0] : csv.split(",");
-            int[] idx = new int[p.length]; int n = 0;
-            for (String s : p) try { idx[n++] = Integer.parseInt(s.trim()); } catch (Exception ignored) {}
-            int[] fin = java.util.Arrays.copyOf(idx, n);
+            int[] fin = camIdx(csv);
             new Thread(() -> camImportNow(fin, sub)).start();
         }
 
@@ -924,8 +946,10 @@ public class MainActivity extends BridgeActivity {
     private static final String CAM_PERM = "com.loma.viewer.USB_PERMISSION";
     private static final String CARD_TREE = "loma_card_tree_uri";
     private static final java.util.regex.Pattern CAM_IMG = java.util.regex.Pattern.compile("(?i).+\\\\.(jpe?g|png|heic|heif|tiff?|cr2|cr3|nef|nrw|arw|dng|orf|rw2|raf|pef|srw)$");
-    private final List<JSONObject> camItems = new ArrayList<>();
-    private final List<Object> camRefs = new ArrayList<>(); // Integer (PTP handle) or Uri (card document)
+    private final List<JSONObject> camItems = new ArrayList<>(); // photos already read (stars block, thumbnail)
+    private final List<JSONObject> camList = new ArrayList<>(); // every photo found: name, size, shot time, lock; no file bytes read
+    private final List<Object> camRefs = new ArrayList<>(); // parallel to camList: Integer (PTP handle) or Uri (card document)
+    private volatile boolean camStaged = false, camHalt = false, camListing = false;
     private volatile String camState = "idle", camError = "", camSource = "";
     private volatile int camDone = 0, camTotal = 0;
     private volatile android.mtp.MtpDevice camMtp;
@@ -933,13 +957,90 @@ public class MainActivity extends BridgeActivity {
 
     private void camSet(String s, String e) { camState = s; camError = e == null ? "" : e; }
     private void camReset(String source) {
-        synchronized (camItems) { camItems.clear(); camRefs.clear(); }
+        synchronized (camItems) { camItems.clear(); }
+        synchronized (camList) { camList.clear(); camRefs.clear(); }
         synchronized (camSlots) { camSlots.clear(); }
-        camDone = 0; camTotal = 0; camSource = source;
+        camDone = 0; camTotal = 0; camSource = source; camHalt = false; camListing = false;
     }
     private void camCloseMtp() { try { if (camMtp != null) camMtp.close(); } catch (Exception ignored) {} camMtp = null; }
     private void camAdd(JSONObject o, Object ref) {
-        synchronized (camItems) { try { o.put("i", camItems.size()); } catch (Exception ignored) {} camItems.add(o); camRefs.add(ref); }
+        synchronized (camList) { try { o.put("i", camList.size()); } catch (Exception ignored) {} camList.add(o); camRefs.add(ref); }
+    }
+    private static int[] camIdx(String csv) {
+        String[] p = csv == null ? new String[0] : csv.split(",");
+        int[] idx = new int[p.length]; int n = 0;
+        for (String s : p) try { idx[n++] = Integer.parseInt(s.trim()); } catch (Exception ignored) {}
+        return java.util.Arrays.copyOf(idx, n);
+    }
+    // Listing finished: staged mode waits for the web side to ask for photos, the old mode reads the whole card.
+    private void camListed() {
+        camListing = false;
+        if (camStaged) { camDone = 0; camTotal = 0; camSet("ready", ""); return; }
+        int n; synchronized (camList) { n = camList.size(); }
+        int[] all = new int[n]; for (int i = 0; i < n; i++) all[i] = i;
+        camAnalyseNow(all);
+    }
+    // Reads stars block and thumbnail of the requested photos, in the order asked; camStop() ends it after the current photo.
+    private void camAnalyseNow(int[] idx) {
+        camSet("scanning", ""); camDone = 0; camTotal = idx.length;
+        try {
+            for (int k : idx) {
+                if (camHalt) break;
+                JSONObject base; Object ref;
+                synchronized (camList) { if (k < 0 || k >= camList.size()) { camDone++; continue; } base = camList.get(k); ref = camRefs.get(k); }
+                JSONObject o = new JSONObject(base.toString());
+                if (ref instanceof Integer) camReadUsb(o, (Integer) ref); else camReadCard(o, (Uri) ref);
+                synchronized (camItems) { camItems.add(o); }
+                camDone++;
+            }
+            camSet("ready", "");
+        } catch (Exception e) { Log.e(TAG, "camAnalyse", e); camSet("ready", "Lettura interrotta: " + e.getMessage()); }
+    }
+    private void camReadUsb(JSONObject o, int h) {
+        android.mtp.MtpDevice m = camMtp;
+        if (m == null) return;
+        long size = o.optLong("size");
+        try {
+            byte[] head = new byte[(int) Math.min(size, 131072)];
+            long n = m.getPartialObject(h, 0, head.length, head);
+            if (n > 0) {
+                o.put("head", Base64.encodeToString(head, 0, (int) n, Base64.NO_WRAP));
+                byte[] x = camXmpBeyond(head, (int) n, size, (off, buf, len) -> (int) m.getPartialObject(h, off, len, buf));
+                if (x != null) o.put("head2", Base64.encodeToString(x, Base64.NO_WRAP));
+            }
+        } catch (Exception ignored) {}
+        try { byte[] t = m.getThumbnail(h); if (t != null && t.length > 0) o.put("thumb", Base64.encodeToString(t, Base64.NO_WRAP)); } catch (Exception ignored) {}
+    }
+    private void camReadCard(JSONObject o, Uri u) {
+        android.content.ContentResolver cr = getContentResolver();
+        long size = o.optLong("size");
+        String name = o.optString("name");
+        try (InputStream in = cr.openInputStream(u)) {
+            if (in != null) {
+                byte[] head = new byte[(int) Math.min(size > 0 ? size : 262144, 262144)];
+                int off = 0, n;
+                while (off < head.length && (n = in.read(head, off, head.length - off)) > 0) off += n;
+                if (off > 0) {
+                    o.put("head", Base64.encodeToString(head, 0, off, Base64.NO_WRAP));
+                    try (android.os.ParcelFileDescriptor pfd = cr.openFileDescriptor(u, "r"); java.io.FileInputStream fi = new java.io.FileInputStream(pfd.getFileDescriptor())) {
+                        final java.nio.channels.FileChannel ch = fi.getChannel();
+                        byte[] x = camXmpBeyond(head, off, size, (at, buf, len) -> {
+                            java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(buf, 0, len);
+                            int got = 0, r;
+                            while (got < len && (r = ch.read(bb, at + got)) > 0) got += r;
+                            return got;
+                        });
+                        if (x != null) o.put("head2", Base64.encodeToString(x, Base64.NO_WRAP));
+                    } catch (Exception ignored) {}
+                }
+            }
+        } catch (Exception ignored) {}
+        if (name.toLowerCase(java.util.Locale.ROOT).matches(".+\\\\.(jpe?g|png|heic|heif)$")) {
+            try {
+                android.graphics.Bitmap b = DocumentsContract.getDocumentThumbnail(cr, u, new android.graphics.Point(320, 320), null);
+                if (b != null) { java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(); b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, bo); o.put("thumb", Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP)); }
+            } catch (Exception ignored) {}
+        }
     }
 
     private interface CamRead { int at(long off, byte[] buf, int len) throws Exception; }
@@ -1028,7 +1129,7 @@ public class MainActivity extends BridgeActivity {
             if (conn == null) throw new java.io.IOException("Impossibile aprire la fotocamera USB");
             android.mtp.MtpDevice m = new android.mtp.MtpDevice(d);
             if (!m.open(conn)) { conn.close(); throw new java.io.IOException("Fotocamera occupata da un'altra app (es. Camera Connect o File): chiudila e riprova"); }
-            camMtp = m;
+            camMtp = m; camListing = true;
             android.mtp.MtpDeviceInfo info = m.getDeviceInfo();
             if (info != null) camSource = (info.getManufacturer() + " " + info.getModel()).trim();
             java.util.ArrayDeque<int[]> q = new java.util.ArrayDeque<>(); // {storage, parent, slot}
@@ -1057,33 +1158,25 @@ public class MainActivity extends BridgeActivity {
                     JSONObject o = new JSONObject();
                     o.put("name", name); o.put("size", size);
                     o.put("locked", oi.getProtectionStatus() != 0); o.put("slot", cur[2]);
-                    try {
-                        byte[] head = new byte[(int) Math.min(size, 131072)];
-                        long n = m.getPartialObject(h, 0, head.length, head);
-                        if (n > 0) {
-                            o.put("head", Base64.encodeToString(head, 0, (int) n, Base64.NO_WRAP));
-                            final int fh = h;
-                            byte[] x = camXmpBeyond(head, (int) n, size, (off, buf, len) -> (int) m.getPartialObject(fh, off, len, buf));
-                            if (x != null) o.put("head2", Base64.encodeToString(x, Base64.NO_WRAP));
-                        }
-                    } catch (Exception ignored) {}
-                    try { byte[] t = m.getThumbnail(h); if (t != null && t.length > 0) o.put("thumb", Base64.encodeToString(t, Base64.NO_WRAP)); } catch (Exception ignored) {}
+                    // Shot time as the camera recorded it: the only value that stays the same across cards and numbering resets.
+                    long when = oi.getDateCreated(); if (when <= 0) when = oi.getDateModified();
+                    o.put("t", when);
                     camAdd(o, Integer.valueOf(h));
                 }
             }
-            camSet("ready", "");
+            camListed();
         } catch (Exception e) { Log.e(TAG, "camScanUsb", e); camSet("error", "Lettura fotocamera fallita: " + e.getMessage()); }
     }
 
     private void camScanCard(Uri tree) {
         try {
             camReset(folderDisplay(tree));
-            camSet("scanning", "");
+            camSet("scanning", ""); camListing = true;
             android.content.ContentResolver cr = getContentResolver();
             java.util.ArrayDeque<String> q = new java.util.ArrayDeque<>();
             q.add(DocumentsContract.getTreeDocumentId(tree));
             String[] cols = { DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_FLAGS };
+                DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.COLUMN_SIZE, DocumentsContract.Document.COLUMN_FLAGS, DocumentsContract.Document.COLUMN_LAST_MODIFIED };
             while (!q.isEmpty()) {
                 String pid = q.poll();
                 try (Cursor c = cr.query(DocumentsContract.buildChildDocumentsUriUsingTree(tree, pid), cols, null, null, null)) {
@@ -1101,37 +1194,12 @@ public class MainActivity extends BridgeActivity {
                         o.put("name", name); o.put("size", size);
                         // Camera "protect" sets the DCF read-only attribute: the provider then omits FLAG_SUPPORTS_WRITE.
                         o.put("locked", (flags & DocumentsContract.Document.FLAG_SUPPORTS_WRITE) == 0);
-                        try (InputStream in = cr.openInputStream(u)) {
-                            if (in != null) {
-                                byte[] head = new byte[(int) Math.min(size > 0 ? size : 262144, 262144)];
-                                int off = 0, n;
-                                while (off < head.length && (n = in.read(head, off, head.length - off)) > 0) off += n;
-                                if (off > 0) {
-                                    o.put("head", Base64.encodeToString(head, 0, off, Base64.NO_WRAP));
-                                    try (android.os.ParcelFileDescriptor pfd = cr.openFileDescriptor(u, "r"); java.io.FileInputStream fi = new java.io.FileInputStream(pfd.getFileDescriptor())) {
-                                        final java.nio.channels.FileChannel ch = fi.getChannel();
-                                        byte[] x = camXmpBeyond(head, off, size, (at, buf, len) -> {
-                                            java.nio.ByteBuffer bb = java.nio.ByteBuffer.wrap(buf, 0, len);
-                                            int got = 0, r;
-                                            while (got < len && (r = ch.read(bb, at + got)) > 0) got += r;
-                                            return got;
-                                        });
-                                        if (x != null) o.put("head2", Base64.encodeToString(x, Base64.NO_WRAP));
-                                    } catch (Exception ignored) {}
-                                }
-                            }
-                        } catch (Exception ignored) {}
-                        if (name.toLowerCase(java.util.Locale.ROOT).matches(".+\\\\.(jpe?g|png|heic|heif)$")) {
-                            try {
-                                android.graphics.Bitmap b = DocumentsContract.getDocumentThumbnail(cr, u, new android.graphics.Point(320, 320), null);
-                                if (b != null) { java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream(); b.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, bo); o.put("thumb", Base64.encodeToString(bo.toByteArray(), Base64.NO_WRAP)); }
-                            } catch (Exception ignored) {}
-                        }
+                        o.put("t", c.isNull(5) ? 0 : c.getLong(5));
                         camAdd(o, u);
                     }
                 }
             }
-            camSet("ready", "");
+            camListed();
         } catch (Exception e) { Log.e(TAG, "camScanCard", e); camSet("error", "Lettura scheda fallita: " + e.getMessage()); }
     }
 
@@ -1203,7 +1271,7 @@ public class MainActivity extends BridgeActivity {
         int ok = 0; String lastErr = "";
         for (int k : idx) {
             JSONObject it; Object ref;
-            synchronized (camItems) { if (k < 0 || k >= camItems.size()) { camDone++; continue; } it = camItems.get(k); ref = camRefs.get(k); }
+            synchronized (camList) { if (k < 0 || k >= camList.size()) { camDone++; continue; } it = camList.get(k); ref = camRefs.get(k); }
             FtpDestination dest = null; File temp = null;
             try {
                 String name = it.getString("name");

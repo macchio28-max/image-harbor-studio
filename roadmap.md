@@ -19,4 +19,5 @@
 - [x] Add “Cambia cartella” in Android camera import using the existing persistent native picker; verified with 16 tests and tablet/phone browser simulation; thumbnail and MediaStore fixes retained for the next automated APK.
 - [x] Catalogs per shoot: exact-star import filter, only classified photos listed, catalog sub-folders, reopen/auto-restore, incremental imports showing only new photos; verified with 83 tests, Java compilation and a simulated Android bridge in the browser.
 - [ ] Verify catalogs on the installed APK (USB camera, saved card without picker, microSD folders, reopening large RAW catalogs) and on the Mac DMG — requires the devices.
-
+- [x] Ingest continuity: card listed first, newest shots read in blocks of 300 with Prosegui/Ferma, earlier readings remembered by shot time; verified with 95 tests, Java compilation and a 330-photo folder in the browser.
+- [ ] Verify staged ingest on the installed APK (shot time reported by the Canon over USB and by the card reader, speed of the listing on 1000+ shots) — requires the devices.
