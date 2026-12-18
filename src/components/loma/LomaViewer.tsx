@@ -46,6 +46,7 @@ import { ContactSheet } from "./ContactSheet";
 import { ProvenancePanel } from "./ProvenancePanel";
 import { type CullItem, type CullFilter, IMAGE_RE, readCull, readCullTags, applyFilter } from "./culling";
 import { developCanvas, developCanvasAsync, autoMeasure } from "./develop";
+import { boundedPhotoOffset, photoStep, photoSwipe } from "./photo-navigation";
 
 type Meta = Record<string, any>;
 const EMPTY_META = {};
@@ -245,11 +246,12 @@ export function LomaViewer() {
     const r = el.getBoundingClientRect();
     const px = ax ?? r.width / 2, py = ay ?? r.height / 2;
     const { scale: z, off: o } = state.current;
-    const n = Math.min(Math.max(next, 0.02), 40);
+    const n = Math.min(Math.max(next, compare ? 0.02 : fitScale.current), 40);
     const k = n / z;
     setScale(n);
-    setOff({ x: px - (px - o.x) * k, y: py - (py - o.y) * k });
-  }, []);
+    const proposed = { x: px - (px - o.x) * k, y: py - (py - o.y) * k };
+    setOff(!compare && img ? boundedPhotoOffset(proposed, r.width, r.height, img.w, img.h, n) : proposed);
+  }, [img, compare]);
 
   const [isFull, setIsFull] = useState(false);
   useEffect(() => {
@@ -364,7 +366,8 @@ export function LomaViewer() {
   const openLoupe = (id?: string | null) => { setView("loupe"); const it = session.find((s) => s.id === (id ?? curId)); if (it) { setCurId(it.id); openFile(it.file); } };
   const multiInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement | null>(null);
-  const swipe = useRef<{ x: number; y: number } | null>(null);
+  const tapStart = useRef<{ x: number; y: number; time: number; type: string; fit: boolean } | null>(null);
+  const lastTap = useRef<{ x: number; y: number; time: number } | null>(null);
   const fitScale = useRef(1);
   const visible = applyFilter(session, filter);
   const [multi, setMulti] = useState<Set<string>>(new Set());
@@ -415,7 +418,7 @@ export function LomaViewer() {
   const step = (d: number) => {
     if (!visible.length) return;
     const i = visible.findIndex((v) => v.id === curId);
-    const n = visible[Math.min(visible.length - 1, Math.max(0, (i < 0 ? 0 : i) + d))];
+    const n = visible[photoStep(i, d, visible.length)];
     if (n && n.id !== curId) selectItem(n.id);
   };
   const updateCur = (p: Partial<CullItem>) =>
@@ -1112,9 +1115,11 @@ export function LomaViewer() {
     (e.currentTarget as Element).setPointerCapture?.(e.pointerId);
     pointers.current.set(e.pointerId, local(e));
     const pts: { x: number; y: number }[] = [...pointers.current.values()] as any;
+    if (pts.length === 1) tapStart.current = { ...local(e), time: Date.now(), type: e.pointerType, fit: state.current.scale <= fitScale.current * 1.02 };
+    else { tapStart.current = null; lastTap.current = null; }
     if (pts.length === 2) {
       const d = Math.hypot(pts[0]!.x - pts[1]!.x, pts[0]!.y - pts[1]!.y);
-      gesture.current = { type: "pinch", d, scale: state.current.scale };
+      gesture.current = { type: "pinch", d: Math.max(1, d), scale: state.current.scale, off: state.current.off, center: { x: (pts[0]!.x + pts[1]!.x) / 2, y: (pts[0]!.y + pts[1]!.y) / 2 } };
     } else if (mode === "select" && !cropping && pts.length === 1) {
       const p = toImage(local(e));
       gesture.current = { type: "sel", start: p };
@@ -1131,10 +1136,20 @@ export function LomaViewer() {
     const pts: { x: number; y: number }[] = [...pointers.current.values()] as any;
     if (g.type === "pinch" && pts.length >= 2) {
       const d = Math.hypot(pts[0]!.x - pts[1]!.x, pts[0]!.y - pts[1]!.y);
-      setZoom(g.scale * (d / g.d), (pts[0]!.x + pts[1]!.x) / 2, (pts[0]!.y + pts[1]!.y) / 2);
+      if (compare) setZoom(g.scale * (d / g.d), (pts[0]!.x + pts[1]!.x) / 2, (pts[0]!.y + pts[1]!.y) / 2);
+      else if (img) {
+        const n = Math.min(40, Math.max(fitScale.current, g.scale * d / g.d));
+        const k = n / g.scale, r = stage.current!.getBoundingClientRect();
+        const proposed = { x: (pts[0]!.x + pts[1]!.x) / 2 - (g.center.x - g.off.x) * k, y: (pts[0]!.y + pts[1]!.y) / 2 - (g.center.y - g.off.y) * k };
+        setScale(n);
+        setOff(boundedPhotoOffset(proposed, r.width, r.height, img.w, img.h, n));
+      }
     } else if (g.type === "pan") {
       const p = local(e);
-      setOff({ x: g.off.x + p.x - g.start.x, y: g.off.y + p.y - g.start.y });
+      if (!compare && state.current.scale <= fitScale.current * 1.02) return;
+      const proposed = { x: g.off.x + p.x - g.start.x, y: g.off.y + p.y - g.start.y };
+      const r = stage.current!.getBoundingClientRect();
+      setOff(!compare && img ? boundedPhotoOffset(proposed, r.width, r.height, img.w, img.h, state.current.scale) : proposed);
     } else if (g.type === "sel" && img) {
       const p = toImage(local(e));
       const x = Math.max(0, Math.min(g.start.x, p.x)), y = Math.max(0, Math.min(g.start.y, p.y));
@@ -1142,9 +1157,29 @@ export function LomaViewer() {
     }
   };
   const onUp = (e: React.PointerEvent) => {
+    const start = tapStart.current;
+    tapStart.current = null;
+    if (start && e.type !== "pointercancel" && !compare && mode === "move" && !cropping && img) {
+      const p = local(e), dx = p.x - start.x, dy = p.y - start.y;
+      const direction = start.type === "touch" && start.fit ? photoSwipe(dx, dy) : 0;
+      if (direction) { lastTap.current = null; step(direction); }
+      else if (Math.hypot(dx, dy) < 10 && Date.now() - start.time < 500) {
+        const previous = lastTap.current;
+        if (start.type === "mouse" || (previous && Date.now() - previous.time < 350 && Math.hypot(p.x - previous.x, p.y - previous.y) < 30)) {
+          lastTap.current = null;
+          setSel(null);
+          if (state.current.scale > fitScale.current * 1.02) fit();
+          else setZoom(Math.max(1, fitScale.current * 2), p.x, p.y);
+        } else if (start.type === "touch") lastTap.current = { ...p, time: Date.now() };
+      } else lastTap.current = null;
+    }
     if (penPointer.current === e.pointerId) penPointer.current = null;
     pointers.current.delete(e.pointerId);
     if (pointers.current.size === 0) gesture.current = null;
+    else if (gesture.current?.type === "pinch" && pointers.current.size === 1) {
+      const remaining = [...pointers.current.values()][0];
+      if (remaining) gesture.current = { type: "pan", start: remaining, off: state.current.off };
+    }
   };
 
   const need = () => {
@@ -1673,25 +1708,23 @@ export function LomaViewer() {
 
   const renderMain = () => (<main
           ref={stage}
-          className={`relative min-w-0 flex-1 touch-none overflow-hidden rounded-lg border bg-canvas ${drag || compare ? "border-primary" : "border-border"} ${img ? (mode === "move" ? "cursor-grab active:cursor-grabbing" : "cursor-crosshair") : ""}`}
+          aria-label="Foto in grande"
+          data-photo-scale={scale}
+          data-photo-x={off.x}
+          data-photo-y={off.y}
+          className={`relative min-w-0 flex-1 touch-none overflow-hidden rounded-lg border bg-canvas ${drag || compare ? "border-primary" : "border-border"} ${img ? (mode === "move" ? (!compare && scale <= fitScale.current * 1.02 ? "cursor-zoom-in" : "cursor-grab active:cursor-grabbing") : "cursor-crosshair") : ""}`}
           onPointerDown={onDown}
           onPointerMove={onMove}
           onPointerUp={onUp}
           onPointerCancel={onUp}
           onDoubleClick={(e) => {
+            if (!compare) return; // single mouse click and touch double tap are handled by pointers
             if (!img) return;
             if ((e.target as HTMLElement).closest("button")) return;
             setSel(null);
             if (scale >= 0.499) { fit(); return; }
             const r = stage.current!.getBoundingClientRect();
             setZoom(0.5, e.clientX - r.left, e.clientY - r.top);
-          }}
-          onTouchStart={(e) => { if (penPointer.current !== null) return; const t = e.touches[0]!; swipe.current = e.touches.length === 1 ? { x: t.clientX, y: t.clientY } : null; }}
-          onTouchEnd={(e) => {
-            const s = swipe.current; swipe.current = null;
-            if (!s || session.length < 2 || scale > fitScale.current * 1.02) return;
-            const t = e.changedTouches[0]!, dx = t.clientX - s.x, dy = t.clientY - s.y;
-            if (Math.abs(dx) > 80 && Math.abs(dy) < 60) step(dx < 0 ? 1 : -1);
           }}
           onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
           onDragLeave={() => setDrag(false)}

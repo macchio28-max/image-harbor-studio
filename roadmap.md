@@ -21,3 +21,6 @@
 - [ ] Verify catalogs on the installed APK (USB camera, saved card without picker, microSD folders, reopening large RAW catalogs) and on the Mac DMG — requires the devices.
 - [x] Ingest continuity: card listed first, newest shots read in blocks of 300 with Prosegui/Ferma, earlier readings remembered by shot time; verified with 95 tests, Java compilation and a 330-photo folder in the browser.
 - [ ] Verify staged ingest on the installed APK (shot time reported by the Canon over USB and by the card reader, speed of the listing on 1000+ shots) — requires the devices.
+
+- [x] Fixed FIT, bounded enlarged-photo movement, mouse click/touch double tap and social-style navigation; verified in desktop/touch browser with real two-finger events and 101 tests.
+- [ ] Verify large-photo gestures on Lorenzo’s physical tablet — requires the device and published update.
