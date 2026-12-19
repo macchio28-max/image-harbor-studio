@@ -47,6 +47,7 @@ import { ProvenancePanel } from "./ProvenancePanel";
 import { type CullItem, type CullFilter, IMAGE_RE, readCull, readCullTags, applyFilter } from "./culling";
 import { developCanvas, developCanvasAsync, autoMeasure } from "./develop";
 import { boundedPhotoOffset, photoStep, photoSwipe } from "./photo-navigation";
+import { cropTarget, emptyCropSettings, type CropSettings, type CropRect } from "./crop-output";
 
 type Meta = Record<string, any>;
 const EMPTY_META = {};
@@ -64,9 +65,14 @@ export function LomaViewer() {
   const [off, setOff] = useState({ x: 0, y: 0 });
   const [mode, setMode] = useState<Mode>("move");
   const [adjust, setAdjust] = useState<Adjust>(defaultAdjust);
-  const [crop, setCrop] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [crop, setCrop] = useState<CropRect | null>(null);
+  const [cropSettings, setCropSettings] = useState<CropSettings>({ ...emptyCropSettings });
   const [cropping, setCropping] = useState(false);
   const [aspect, setAspect] = useState<number | null>(null);
+  useEffect(() => {
+    setCropSettings(crop?.settings ?? { ...emptyCropSettings });
+    setAspect(crop?.ratio ?? null);
+  }, [img, crop]);
   const [phone, setPhone] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
@@ -76,6 +82,8 @@ export function LomaViewer() {
     mq.addEventListener("change", f); return () => mq.removeEventListener("change", f);
   }, []);
   const cropDrag = useRef<{ h: string; x: number; y: number; s: { x: number; y: number; w: number; h: number } } | null>(null);
+  const settingsBox = useRef<CropRect | null>(null);
+  useEffect(() => { settingsBox.current = null; }, [img, crop]);
   const [sel, setSel] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [compare, setCompare] = useState(false);
   const [active, setActive] = useState<"A" | "B">("A");
@@ -179,14 +187,14 @@ export function LomaViewer() {
     const r = autoMeasure(imgEl.current!, img!.w, img!.h);
     setAdjust((a) => ({ ...a, exposure: r.exposure }));
   };
-  const aspectSel = (ratio: number | null) => {
+  const aspectSel = (ratio: number | null, box?: CropRect | null) => {
     setAspect(ratio);
     if (!img) return;
     setCropping(true); setMode("select");
     if (!ratio) { setSel((c) => c && c.w > 4 ? c : crop ? { ...crop } : { x: img.w * 0.1, y: img.h * 0.1, w: img.w * 0.8, h: img.h * 0.8 }); return; }
     // Fit the ratio inside the current box (or the photo), keeping its centre.
     setSel((c) => {
-      const b = c && c.w > 4 ? c : crop ?? { x: 0, y: 0, w: img.w, h: img.h };
+      const b = box ?? (c && c.w > 4 && c.h > 4 ? c : crop ?? { x: 0, y: 0, w: img.w, h: img.h });
       let w = b.w, h = w / ratio;
       if (h > b.h) { h = b.h; w = h * ratio; }
       const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
@@ -227,7 +235,15 @@ export function LomaViewer() {
     }
     setSel({ x: l, y: t, w: r - l, h: b - t });
   };
-  const cropUp = (e: React.PointerEvent) => { e.stopPropagation(); cropDrag.current = null; };
+  const cropUp = (e: React.PointerEvent) => { e.stopPropagation(); cropDrag.current = null; settingsBox.current = sel; };
+  const changeCropSettings = (v: CropSettings) => {
+    setCropSettings(v);
+    const target = cropTarget(v);
+    if (!target.error) {
+      settingsBox.current ??= sel ?? crop ?? (img ? { x: 0, y: 0, w: img.w, h: img.h } : null);
+      aspectSel(target.ratio, settingsBox.current);
+    }
+  };
 
   const fit = useCallback((w?: number, h?: number) => {
     const el = stage.current;
@@ -1661,13 +1677,19 @@ export function LomaViewer() {
 
   const startCrop = () => {
     if (!img) return;
+    settingsBox.current = crop ?? { x: 0, y: 0, w: img.w, h: img.h };
+    const target = cropTarget(cropSettings);
+    if (target.ratio && !target.error) { aspectSel(target.ratio); return; }
     setCropping(true); setMode("select");
     setSel((cur) => cur && cur.w > 4 ? cur : crop ? { ...crop } : { x: img.w * 0.1, y: img.h * 0.1, w: img.w * 0.8, h: img.h * 0.8 });
   };
-  const cancelCrop = () => { setCropping(false); setSel(null); };
+  const cancelCrop = () => { settingsBox.current = null; setCropping(false); setSel(null); setCropSettings(crop?.settings ?? { ...emptyCropSettings }); setAspect(crop?.ratio ?? null); };
   const applyCrop = () => {
+    const target = cropTarget(cropSettings);
+    if (target.error) { notify(target.error); return; }
     if (!sel || sel.w < 4 || sel.h < 4) { startCrop(); notify("Trascina sulla foto per scegliere l'area, poi premi Applica."); return; }
-    setCrop({ x: Math.round(sel.x), y: Math.round(sel.y), w: Math.round(sel.w), h: Math.round(sel.h) });
+    setCrop({ x: sel.x, y: sel.y, w: sel.w, h: sel.h, settings: { ...cropSettings }, ratio: aspect, ...(target.output ? { output: target.output } : {}) });
+    settingsBox.current = null;
     setSel(null); setCropping(false); setMode("move");
     notify("Ritaglio applicato.");
   };
@@ -1809,7 +1831,7 @@ export function LomaViewer() {
                 <div onPointerDown={(e) => e.stopPropagation()} onDoubleClick={(e) => e.stopPropagation()}
                   className="no-drag absolute bottom-12 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-lg bg-popover/95 p-2 text-sm shadow-lg">
                   <span className="hidden px-1 text-muted-foreground sm:inline">Trascina angoli e lati</span>
-                  <button onClick={applyCrop} className="rounded-md bg-primary px-4 py-2 font-medium text-primary-foreground">Applica ritaglio</button>
+                  <button disabled={!!cropTarget(cropSettings).error} onClick={applyCrop} className="rounded-md bg-primary px-4 py-2 font-medium text-primary-foreground disabled:opacity-50">Applica ritaglio</button>
                   <button onClick={cancelCrop} className="rounded-md bg-secondary px-3 py-2">Annulla</button>
                 </div>
               )}
@@ -2004,8 +2026,9 @@ export function LomaViewer() {
             adjust={adjust} setAdjust={setAdjust} hist={hist} hasImage={!!img}
             onAutoWb={autoWb} onAutoExposure={autoExposure}
             cropping={cropping} aspect={aspect} sheet={phone}
-            onAspect={aspectSel} onStartCrop={startCrop} onApplyCrop={applyCrop} onCancelCrop={cancelCrop} onResetCrop={() => { setCrop(null); setSel(null); setCropping(false); }}
-            onResetAll={() => { setAdjust(defaultAdjust); setCrop(null); setSel(null); setCropping(false); }}
+            cropSettings={cropSettings} onCropSettings={changeCropSettings}
+            onAspect={r => { setCropSettings({ ...emptyCropSettings }); aspectSel(r); }} onStartCrop={startCrop} onApplyCrop={applyCrop} onCancelCrop={cancelCrop} onResetCrop={() => { setCrop(null); setSel(null); setCropping(false); setCropSettings({ ...emptyCropSettings }); setAspect(null); }}
+            onResetAll={() => { setAdjust(defaultAdjust); setCrop(null); setSel(null); setCropping(false); setCropSettings({ ...emptyCropSettings }); setAspect(null); }}
             onClose={() => { setToolsOpen(false); setBrush((b) => ({ ...b, on: false })); }}
             getFull={img ? fullDeveloped : undefined}
             brush={brush} setBrush={setBrush} onClearMask={clearMask}

@@ -7,6 +7,8 @@ import {
 import { type Adjust, defaultAdjust, monotoneSpline, WB_PRESETS, type WbMode, type Tone } from "./develop";
 import { UserPresets } from "./UserPresets";
 import { DetailAi } from "./DetailAi";
+import { CropDimensions } from "./CropDimensions";
+import { cropTarget, type CropSettings } from "./crop-output";
 import { Brush, Eraser, Eye, EyeOff, Trash2 } from "lucide-react";
 
 export type BrushState = { on: boolean; erase: boolean; size: number; overlay: boolean };
@@ -53,6 +55,7 @@ export function DevelopPanel(props: {
   adjust: Adjust; setAdjust: SetA; hist: Uint32Array[] | null; hasImage: boolean;
   onAutoWb: () => void; onAutoExposure: () => void;
   cropping: boolean; aspect: number | null;
+  cropSettings: CropSettings; onCropSettings: (v: CropSettings) => void;
   onAspect: (r: number | null) => void; onStartCrop: () => void; onApplyCrop: () => void; onCancelCrop: () => void; onResetCrop: () => void;
   onResetAll: () => void; onClose: () => void;
   /** Phone: floating resizable bottom sheet instead of a side column. */
@@ -79,15 +82,18 @@ export function DevelopPanel(props: {
     switch (t.id) {
       case "cut": return (
         <div className="space-y-3">
+          <CropDimensions value={props.cropSettings} onChange={props.onCropSettings} />
+          {props.cropSettings.mode === "ratio" && (
           <div className="flex flex-wrap gap-1">
             {ASPECTS.map(([l, r]) => (
               <button key={l} onClick={() => props.onAspect(r)} className={`rounded border px-2 py-1 text-xs ${props.aspect === r ? "border-primary bg-primary/20 text-foreground" : "border-border bg-secondary hover:bg-accent"}`}>{l}</button>
             ))}
           </div>
+          )}
           {S("Raddrizza", "straighten", -45, 45, 0.1)}
           {props.cropping ? (
             <div className="flex gap-2">
-              <button onClick={props.onApplyCrop} className="inline-flex flex-1 items-center justify-center gap-1 rounded-md bg-primary py-2 text-sm font-medium text-primary-foreground"><Check className="h-4 w-4" /> Applica</button>
+              <button disabled={!!cropTarget(props.cropSettings).error} onClick={props.onApplyCrop} className="inline-flex flex-1 items-center justify-center gap-1 rounded-md bg-primary py-2 text-sm font-medium text-primary-foreground disabled:opacity-50"><Check className="h-4 w-4" /> Applica</button>
               <button onClick={props.onCancelCrop} className="rounded-md bg-secondary px-3 py-2 text-sm">Annulla</button>
             </div>
           ) : (

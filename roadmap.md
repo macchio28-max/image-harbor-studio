@@ -24,3 +24,6 @@
 
 - [x] Fixed FIT, bounded enlarged-photo movement, mouse click/touch double tap and social-style navigation; verified in desktop/touch browser with real two-finger events and 101 tests.
 - [ ] Verify large-photo gestures on Lorenzo’s physical tablet — requires the device and published update.
+
+- [x] Exact crop size controls (px/cm, ppi only), resampling, swap/clear and print formats; verified conversion tests and browser downloads at 1181×1772 / 300 ppi and 1920×1080 / 240 ppi.
+- [ ] Verify crop controls and exported print sizes on Lorenzo’s physical tablet — requires the device and published update.
