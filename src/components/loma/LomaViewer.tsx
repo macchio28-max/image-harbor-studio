@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { ChevronLeft, ChevronRight, Undo2, Redo2, MoreHorizontal, Server, Layers, SquarePen, ClipboardPaste, Replace, Layers2 } from "lucide-react";
 import { imageFromPaste, readClipboardImage } from "./paste-image";
-import { startLiveUpdates, hasUpdate, forceReload } from "@/lib/live-update";
+import { startLiveUpdates, refreshApp, isNativeApp } from "@/lib/live-update";
 import { MASKS, emptyMask } from "./develop";
 import type { BrushState } from "./DevelopPanel";
 import { CompositionDialog } from "./CompositionDialog";
@@ -959,12 +959,12 @@ export function LomaViewer() {
   const canRedo = histRef.current.future.length > 0 && !pendingEdit;
 
   const [nativeApp, setNativeApp] = useState(false);
-  useEffect(() => { setNativeApp(!!(window as any).Capacitor?.isNativePlatform?.()); return startLiveUpdates(); }, []);
+  useEffect(() => { setNativeApp(isNativeApp()); return startLiveUpdates(); }, []);
   const updateApp = async () => {
     const t = sonnerToast.loading("Cerco aggiornamenti…");
-    if (await hasUpdate()) { sonnerToast.success("Nuova versione: ricarico", { id: t, duration: QUICK_MS }); }
-    else sonnerToast.success("Ricarico l'ultima versione", { id: t, duration: QUICK_MS });
-    setTimeout(forceReload, 300);
+    const r = await refreshApp();
+    if (r === "offline") sonnerToast.error("Nessuna connessione: resto su questa versione. Riprova quando sei in rete.", { id: t, duration: 3000 });
+    else sonnerToast.success(r === "updated" ? "Nuova versione: ricarico" : "Sei già all'ultima versione: ricarico", { id: t, duration: QUICK_MS });
   };
   // Paste from clipboard: Cmd/Ctrl+V anywhere (outside text fields) or the toolbar button.
   useEffect(() => {

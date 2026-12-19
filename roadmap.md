@@ -28,3 +28,5 @@
 - [x] Exact crop size controls (px/cm, ppi only), resampling, swap/clear and print formats; verified conversion tests and browser downloads at 1181×1772 / 300 ppi and 1920×1080 / 240 ppi.
 - [ ] Verify crop controls and exported print sizes on Lorenzo’s physical tablet — requires the device and published update.
 - [x] Show and edit stars directly on the large photo; verified mouse/touch, keyboard, unchanged zoom, navigation and thumbnail synchronization (113 tests passed).
+- [x] Tablet app update without reinstalling: installed app recognised through the LomaAndroid bridge, visible «Aggiorna» button, automatic check on start/resume, no reload while offline; verified with unit tests and a simulated bridge in the browser.
+- [ ] Verify «Aggiorna» and the automatic update on the installed APK after the next publish — requires the tablet.
