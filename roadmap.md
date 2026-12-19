@@ -27,3 +27,4 @@
 
 - [x] Exact crop size controls (px/cm, ppi only), resampling, swap/clear and print formats; verified conversion tests and browser downloads at 1181×1772 / 300 ppi and 1920×1080 / 240 ppi.
 - [ ] Verify crop controls and exported print sizes on Lorenzo’s physical tablet — requires the device and published update.
+- [x] Show and edit stars directly on the large photo; verified mouse/touch, keyboard, unchanged zoom, navigation and thumbnail synchronization (113 tests passed).

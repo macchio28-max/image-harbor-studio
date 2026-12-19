@@ -43,6 +43,7 @@ import { BookOpen } from "lucide-react";
 import { convertFile } from "./convert";
 import { stripBlob } from "./sanitize";
 import { ContactSheet } from "./ContactSheet";
+import { PhotoRating } from "./PhotoRating";
 import { ProvenancePanel } from "./ProvenancePanel";
 import { type CullItem, type CullFilter, IMAGE_RE, readCull, readCullTags, applyFilter } from "./culling";
 import { developCanvas, developCanvasAsync, autoMeasure } from "./develop";
@@ -439,6 +440,7 @@ export function LomaViewer() {
   };
   const updateCur = (p: Partial<CullItem>) =>
     curId && setSession((s) => s.map((x) => (x.id === curId ? { ...x, ...p } : x)));
+  const ratedPhoto = session.find((photo) => photo.id === curId && photo.file === img?.file);
 
   const addCompareFiles = async (incoming: File[], side: "A" | "B") => {
     const files = incoming.filter(file => IMAGE_RE.test(file.name)).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
@@ -1888,6 +1890,9 @@ export function LomaViewer() {
               </span>
             </button>
           ))}
+          {!compare && img && view === "loupe" && !cropping && ratedPhoto && (
+            <PhotoRating photo={ratedPhoto} onChange={updateCur} />
+          )}
           {phone && !compare && img && view === "loupe" && (
             <button aria-label="Informazioni immagine" onPointerDown={(e) => e.stopPropagation()} onClick={() => setInfoOpen(true)}
               className="absolute left-2 top-2 z-30 flex h-9 w-9 items-center justify-center rounded-full bg-popover/80 text-foreground shadow">
