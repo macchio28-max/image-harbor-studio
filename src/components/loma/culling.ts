@@ -1,4 +1,5 @@
 import { extractRawPreview } from "./raw-preview";
+import { savedRating } from "./ratings";
 
 export type CullItem = {
   id: string;
@@ -147,6 +148,19 @@ export async function readCullTags(file: File, opts: { light?: boolean } = {}): 
   if (pre.lomaExact === true) return { rating: pre.lomaRating ?? 0, locked: pre.lomaLocked === true, flagged: pre.lomaFlagged === true };
   if (typeof pre.lomaRating === "number") rating = Math.max(rating, pre.lomaRating);
   locked = pre.lomaLocked === true || (await fileReadOnly(file));
+  // A sidecar (.xmp next to the photo) replaces the stars written in the file.
+  let sideAt = 0;
+  if (pre.lomaSidecar instanceof Blob) {
+    try {
+      const x = scanXmpText(await pre.lomaSidecar.text());
+      if (x.rating != null) rating = x.rating;
+      if (x.flagged) flagged = true;
+      sideAt = pre.lomaSidecar.lastModified ?? 0;
+    } catch { /* unreadable sidecar */ }
+  }
+  // Stars given in the viewer are remembered per photo and win, unless the sidecar was changed later.
+  const saved = savedRating(file);
+  if (saved && saved.at >= sideAt) return { rating: saved.rating, locked: saved.locked, flagged: saved.flagged };
   return { rating, locked, flagged };
 }
 

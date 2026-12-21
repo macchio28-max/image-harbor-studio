@@ -450,9 +450,11 @@ public class MainActivity extends BridgeActivity {
                     android.content.ContentValues v = new android.content.ContentValues();
                     v.put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, display);
                     v.put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime);
-                    v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, android.os.Environment.DIRECTORY_PICTURES + "/LoMa");
+                    // Photos go to Pictures/LoMa; anything else (the XMP archive) to Download/LoMa, which the Images collection refuses.
+                    boolean photo = mime != null && mime.startsWith("image/");
+                    v.put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, (photo ? android.os.Environment.DIRECTORY_PICTURES : android.os.Environment.DIRECTORY_DOWNLOADS) + "/LoMa");
                     v.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1);
-                    Uri dest = getContentResolver().insert(android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                    Uri dest = getContentResolver().insert(photo ? android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI : android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
                     if (dest == null) return false;
                     try (OutputStream os = getContentResolver().openOutputStream(dest); InputStream in = new java.io.FileInputStream(f)) {
                         byte[] buf = new byte[1 << 16]; int n;

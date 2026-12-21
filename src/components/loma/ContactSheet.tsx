@@ -1,6 +1,6 @@
 import type React from "react";
 import { useEffect, useRef } from "react";
-import { Flag, Lock, Star, ImageOff, Check, Share2, Download } from "lucide-react";
+import { Flag, Lock, Star, ImageOff, Check, Share2, Download, FileText } from "lucide-react";
 import type { CullFilter, CullItem } from "./culling";
 
 type Props = {
@@ -20,9 +20,10 @@ type Props = {
   onSelectAll: (ids: string[]) => void;
   onShareSel?: () => void;
   onSaveSel?: () => void;
+  onExportXmp?: () => void;
 };
 
-export function ContactSheet({ items, current, size, setSize, onPick, onOpen, hideLock, filter, setFilter, total, selected, onSelect, onClearSel, onSelectAll, onShareSel, onSaveSel }: Props) {
+export function ContactSheet({ items, current, size, setSize, onPick, onOpen, hideLock, filter, setFilter, total, selected, onSelect, onClearSel, onSelectAll, onShareSel, onSaveSel, onExportXmp }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const chip = (a: boolean) => `rounded px-2 py-0.5 text-xs whitespace-nowrap ${a ? "bg-primary text-primary-foreground" : "bg-secondary text-secondary-foreground hover:bg-accent"}`;
   const imgH = Math.round(size * 0.68);
@@ -49,6 +50,7 @@ export function ContactSheet({ items, current, size, setSize, onPick, onOpen, hi
         ))}
         {selected.size > 1 && <><span className="mx-1 h-4 w-px bg-border" /><span className="whitespace-nowrap text-primary">{selected.size} selezionate</span><button className={chip(false)} onClick={onClearSel}>Deseleziona</button>{onShareSel && <button className={chip(true)} onClick={onShareSel}><Share2 className="mr-1 inline h-3 w-3" />Condividi {selected.size}</button>}{onSaveSel && <button className={chip(true)} onClick={onSaveSel}><Download className="mr-1 inline h-3 w-3" />Salva {selected.size}</button>}</>}
         <button className={chip(false)} onClick={() => onSelectAll(items.map((i) => i.id))}>Seleziona tutte</button>
+        {onExportXmp && <button className={chip(false)} title="Salva stelle e flag come file XMP, letti da Lightroom Classic, Capture One e Bridge" onClick={onExportXmp}><FileText className="mr-1 inline h-3 w-3" />Esporta XMP</button>}
         <span className="ml-auto">Dimensione</span>
         <input type="range" min={100} max={320} value={size} onChange={(e) => setSize(Number(e.target.value))} className="w-32 accent-primary" />
       </div>

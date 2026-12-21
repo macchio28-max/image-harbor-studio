@@ -46,6 +46,8 @@ import { ContactSheet } from "./ContactSheet";
 import { PhotoRating } from "./PhotoRating";
 import { ProvenancePanel } from "./ProvenancePanel";
 import { type CullItem, type CullFilter, IMAGE_RE, readCull, readCullTags, applyFilter } from "./culling";
+import { attachSidecars, rememberRating } from "./ratings";
+import { exportSidecars } from "./xmp-export";
 import { developCanvas, developCanvasAsync, autoMeasure } from "./develop";
 import { boundedPhotoOffset, photoStep, photoSwipe } from "./photo-navigation";
 import { cropTarget, emptyCropSettings, type CropSettings, type CropRect } from "./crop-output";
@@ -438,8 +440,19 @@ export function LomaViewer() {
     const n = visible[photoStep(i, d, visible.length)];
     if (n && n.id !== curId) selectItem(n.id);
   };
-  const updateCur = (p: Partial<CullItem>) =>
-    curId && setSession((s) => s.map((x) => (x.id === curId ? { ...x, ...p } : x)));
+  const updateCur = (p: Partial<CullItem>) => {
+    const cur = session.find((x) => x.id === curId);
+    if (!cur) return;
+    // Remembered per photo, so the stars come back when the folder, disk or card is opened again.
+    rememberRating(cur.file, { ...cur, ...p }, Date.now());
+    setSession((s) => s.map((x) => (x.id === cur.id ? { ...x, ...p } : x)));
+  };
+  const exportXmp = async () => {
+    const chosen = multi.size > 1 ? session.filter((s) => multi.has(s.id)) : session;
+    const r = await exportSidecars(chosen).catch(() => ({ count: 0 as const, error: "Non sono riuscito a scrivere i file XMP." }));
+    if (!r) return;
+    notify("error" in r ? r.error : `${r.count} file XMP salvati ${r.where}.`);
+  };
   const ratedPhoto = session.find((photo) => photo.id === curId && photo.file === img?.file);
 
   const addCompareFiles = async (incoming: File[], side: "A" | "B") => {
@@ -517,6 +530,7 @@ export function LomaViewer() {
 
   const importFiles = async (list: FileList | null) => {
     if (compare) return addCompareFiles(Array.from(list ?? []), cloudSide.current ?? activeRef.current);
+    attachSidecars(Array.from(list ?? []));
     const files = Array.from(list ?? []).filter((f) => IMAGE_RE.test(f.name))
       .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     if (!files.length) { notify("Nessuna foto trovata."); return; }
@@ -1904,7 +1918,7 @@ export function LomaViewer() {
           )}
           {!compare && view === "grid" && session.length > 0 && (
             <ContactSheet items={visible} current={curId} size={gridSize} setSize={setGridSize} onPick={setCurId} onOpen={openLoupe} hideLock={mob} filter={filter} setFilter={setFilter} total={session.length}
-              selected={multi} onSelect={selectGrid} onClearSel={() => setMulti(new Set())} onSelectAll={(ids) => setMulti(new Set(ids))} onShareSel={() => shareGroup()} onSaveSel={() => saveGroup()} />
+              selected={multi} onSelect={selectGrid} onClearSel={() => setMulti(new Set())} onSelectAll={(ids) => setMulti(new Set(ids))} onShareSel={() => shareGroup()} onSaveSel={() => saveGroup()} onExportXmp={() => { void exportXmp(); }} />
           )}
         </main>);
 

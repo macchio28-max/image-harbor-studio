@@ -30,3 +30,5 @@
 - [x] Show and edit stars directly on the large photo; verified mouse/touch, keyboard, unchanged zoom, navigation and thumbnail synchronization (113 tests passed).
 - [x] Tablet app update without reinstalling: installed app recognised through the LomaAndroid bridge, visible «Aggiorna» button, automatic check on start/resume, no reload while offline; verified with unit tests and a simulated bridge in the browser.
 - [ ] Verify «Aggiorna» and the automatic update on the installed APK after the next publish — requires the tablet.
+- [x] Stars/lock/flag remembered per photo across folders, disks and cards; XMP sidecar export (next to originals on desktop, chosen folder or ZIP in browsers) and sidecar reading; verified with 125 tests and a reload + reopen + export flow in the browser.
+- [ ] Verify XMP writing next to the originals on the Mac DMG and the ZIP in Download/LoMa on the APK (Java change not compiled here) — requires new DMG/APK and the devices.

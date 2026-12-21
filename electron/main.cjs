@@ -373,6 +373,18 @@ ipcMain.handle("loma:readFolderFile", (_e, dir, name) => {
   const f = path.join(dir, path.basename(name));
   return new Uint8Array(fs.readFileSync(f));
 });
+// XMP sidecar (IMG_0001.xmp next to IMG_0001.CR3): stars and flag for Lightroom Classic / Capture One. Only ever touches the .xmp.
+const sidecarOf = (p) => path.join(path.dirname(p), path.basename(p, path.extname(p)) + ".xmp");
+ipcMain.handle("loma:readSidecar", (_e, p) => {
+  try { const s = sidecarOf(String(p)); return fs.existsSync(s) ? fs.readFileSync(s, "utf8") : null; } catch { return null; }
+});
+ipcMain.handle("loma:writeSidecar", (_e, p, text) => {
+  try {
+    if (!p || !fs.existsSync(String(p))) return false;
+    fs.writeFileSync(sidecarOf(String(p)), String(text), "utf8");
+    return true;
+  } catch { return false; }
+});
 ipcMain.handle("loma:showInFolder", (_e, p) => shell.showItemInFolder(p));
 
 ipcMain.handle("loma:copyImage", (_e, bytes) => {

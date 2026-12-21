@@ -39,6 +39,8 @@ contextBridge.exposeInMainWorld("lomaDesktop", {
   ensureFolder: (root, name) => ipcRenderer.invoke("loma:ensureFolder", root, name),
   listFolder: (dir) => ipcRenderer.invoke("loma:listFolder", dir),
   readFolderFile: (dir, name) => ipcRenderer.invoke("loma:readFolderFile", dir, name),
+  readSidecar: (p) => ipcRenderer.invoke("loma:readSidecar", p),
+  writeSidecar: (p, text) => ipcRenderer.invoke("loma:writeSidecar", p, text),
   showInFolder: (p) => ipcRenderer.invoke("loma:showInFolder", p),
   ftp: {
     ips: () => ipcRenderer.invoke("loma:ftpIPs"),
