@@ -1,7 +1,7 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   RotateCcw, RotateCw, Wand2, FlipHorizontal, FlipVertical, Crop as CropIcon, Pipette, X, Check,
-  Sun, Contrast, SunMoon, CircleDot, Spline, BarChart3, Thermometer, Droplet, Disc3, Grip, Sparkles, CloudFog, Aperture, Focus,
+  Sun, Spline, Thermometer, Sparkles, Focus, Info,
   ChevronUp, ChevronDown,
 } from "lucide-react";
 import { type Adjust, defaultAdjust, monotoneSpline, WB_PRESETS, type WbMode, type Tone } from "./develop";
@@ -14,41 +14,20 @@ import { Brush, Eraser, Eye, EyeOff, Trash2 } from "lucide-react";
 export type BrushState = { on: boolean; erase: boolean; size: number; overlay: boolean };
 
 type SetA = (f: (a: Adjust) => Adjust) => void;
-type AreaId = "crop" | "exp" | "color" | "fx";
-type ToolId =
-  | "cut" | "orient"
-  | "exposure" | "contrast" | "lights" | "wb2" | "curves" | "levels"
-  | "wb" | "vib" | "wheels"
-  | "texture" | "clarity" | "dehaze" | "vig" | "detail" | "mask";
+type SectionId = "info" | "crop" | "light" | "curves" | "color" | "detail" | "fx" | "mask";
 
-const AREAS: { id: AreaId; label: string; tools: { id: ToolId; label: string; I: any; keys: (keyof Adjust)[] }[] }[] = [
-  { id: "crop", label: "Ritaglio", tools: [
-    { id: "cut", label: "Taglierina", I: CropIcon, keys: ["straighten"] },
-    { id: "orient", label: "Ruota / Rifletti", I: RotateCw, keys: ["rotation", "flipH", "flipV"] },
-  ] },
-  { id: "exp", label: "Esposizione", tools: [
-    { id: "exposure", label: "Esposizione", I: Sun, keys: ["exposure"] },
-    { id: "contrast", label: "Contrasto", I: Contrast, keys: ["contrast"] },
-    { id: "lights", label: "Luci / Ombre", I: SunMoon, keys: ["highlight", "shadow"] },
-    { id: "wb2", label: "Bianchi / Neri", I: CircleDot, keys: ["white", "black"] },
-    { id: "curves", label: "Curve", I: Spline, keys: ["curvePts"] },
-    { id: "levels", label: "Livelli", I: BarChart3, keys: ["lvBlack", "lvWhite", "lvGamma"] },
-  ] },
-  { id: "color", label: "Colore", tools: [
-    { id: "wb", label: "Bilanciamento", I: Thermometer, keys: ["kelvin", "tint", "wbMode"] },
-    { id: "vib", label: "Vividezza", I: Droplet, keys: ["vibrance", "saturation"] },
-    { id: "wheels", label: "Ruote colore", I: Disc3, keys: ["cbShadows", "cbMid", "cbHigh"] },
-  ] },
-  { id: "fx", label: "Effetti", tools: [
-    { id: "texture", label: "Texture", I: Grip, keys: ["texture"] },
-    { id: "clarity", label: "Chiarezza", I: Sparkles, keys: ["clarity"] },
-    { id: "dehaze", label: "Foschia", I: CloudFog, keys: ["dehaze"] },
-    { id: "detail", label: "Dettaglio / Nitidezza", I: Focus, keys: ["sharpAmount", "sharpRadius", "sharpMask", "nrLum", "nrColor", "portraitSkin", "portraitEyes", "natureAmount", "aiNr", "aiNrDetail", "srScale", "srProfile"] },
-    { id: "mask", label: "Maschera pennello", I: Brush, keys: ["mask"] },
-    { id: "vig", label: "Vignettatura", I: Aperture, keys: ["vigAmount", "vigMethod"] },
-  ] },
+// Lightroom-style develop sections, in working order.
+const SECTIONS: { id: Exclude<SectionId, "info">; label: string; I: any; keys: (keyof Adjust)[] }[] = [
+  { id: "crop", label: "Ritaglio", I: CropIcon, keys: ["straighten", "rotation", "flipH", "flipV"] },
+  { id: "light", label: "Luce", I: Sun, keys: ["exposure", "contrast", "highlight", "shadow", "white", "black"] },
+  { id: "curves", label: "Curve e livelli", I: Spline, keys: ["curvePts", "lvBlack", "lvWhite", "lvGamma"] },
+  { id: "color", label: "Colore", I: Thermometer, keys: ["kelvin", "tint", "wbMode", "vibrance", "saturation", "cbShadows", "cbMid", "cbHigh"] },
+  { id: "detail", label: "Dettaglio e nitidezza", I: Focus, keys: ["sharpAmount", "sharpRadius", "sharpMask", "nrLum", "nrColor", "portraitSkin", "portraitEyes", "natureAmount", "aiNr", "aiNrDetail", "srScale", "srProfile"] },
+  { id: "fx", label: "Effetti", I: Sparkles, keys: ["texture", "clarity", "dehaze", "vigAmount", "vigMethod"] },
+  { id: "mask", label: "Maschera pennello", I: Brush, keys: ["mask"] },
 ];
 
+const OPEN_KEY = "loma.panel.open";
 const ASPECTS: [string, number | null][] = [["Libero", null], ["1:1", 1], ["3:2", 3 / 2], ["2:3", 2 / 3], ["4:3", 4 / 3], ["4:5", 4 / 5], ["16:9", 16 / 9]];
 
 export function DevelopPanel(props: {
@@ -60,17 +39,30 @@ export function DevelopPanel(props: {
   onResetAll: () => void; onClose: () => void;
   /** Phone: floating resizable bottom sheet instead of a side column. */
   sheet?: boolean;
+  /** Side column: photo information shown, collapsible, between the histogram and the tools. */
+  info?: { summary: string[]; content: ReactNode } | undefined;
   /** Full-resolution developed + cropped photo, for the 1:1 Super Risoluzione inspector. */
   getFull?: (() => HTMLCanvasElement | null) | undefined;
   brush: BrushState; setBrush: (b: BrushState) => void; onClearMask: () => void;
 }) {
-  const { adjust: a, setAdjust } = props;
-  const [area, setArea] = useState<AreaId>("exp");
-  const [tool, setTool] = useState<Record<AreaId, ToolId>>({ crop: "cut", exp: "exposure", color: "wb", fx: "texture" });
+  const { adjust: a, setAdjust, brush, setBrush } = props;
+  const [open, setOpen] = useState<SectionId[]>(["light"]);
+  useEffect(() => {
+    try {
+      const v = JSON.parse(localStorage.getItem(OPEN_KEY) || "null");
+      if (Array.isArray(v)) setOpen(v);
+    } catch { /* keep default */ }
+  }, []);
+  const toggle = (id: SectionId) => setOpen((o) => {
+    const next = o.includes(id) ? o.filter((x) => x !== id) : [...o, id];
+    localStorage.setItem(OPEN_KEY, JSON.stringify(next));
+    return next;
+  });
+  // Painting is only possible while the brush section is in view.
+  const maskOpen = open.includes("mask");
+  useEffect(() => { if (!maskOpen && brush.on) setBrush({ ...brush, on: false }); }, [maskOpen, brush, setBrush]);
   const [h, setH] = useState(42); // sheet height in vh
   const drag = useRef<{ y: number; h: number } | null>(null);
-  const cur = AREAS.find((x) => x.id === area)!;
-  const t = cur.tools.find((x) => x.id === tool[area])!;
   const set = <K extends keyof Adjust>(k: K, v: Adjust[K]) => setAdjust((x) => ({ ...x, [k]: v }));
   const reset = (keys: (keyof Adjust)[]) => setAdjust((x) => { const n: any = { ...x }; keys.forEach((k) => (n[k] = structuredClone(defaultAdjust[k]))); return n; });
   const S = (label: string, k: keyof Adjust, min: number, max: number, step = 1, track?: string) => (
@@ -78,10 +70,10 @@ export function DevelopPanel(props: {
       onChange={(v) => setAdjust((x) => ({ ...x, [k]: v, ...(k === "kelvin" || k === "tint" ? { wbMode: "custom" as WbMode } : {}) }))} />
   );
 
-  const body = (() => {
-    switch (t.id) {
-      case "cut": return (
-        <div className="space-y-3">
+  const body = (id: Exclude<SectionId, "info">): ReactNode => {
+    switch (id) {
+      case "crop": return (
+        <>
           <CropDimensions value={props.cropSettings} onChange={props.onCropSettings} />
           {props.cropSettings.mode === "ratio" && (
           <div className="flex flex-wrap gap-1">
@@ -102,32 +94,36 @@ export function DevelopPanel(props: {
               <button onClick={props.onResetCrop} className="rounded-md bg-secondary px-3 py-2 text-sm">Rimuovi</button>
             </div>
           )}
-          <p className="text-[11px] text-muted-foreground">Trascina angoli e lati per ridimensionare, l'interno per spostare. Puoi riaprire il ritaglio e modificarlo quando vuoi.</p>
-        </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Big onClick={() => set("rotation", a.rotation - 90)} I={RotateCcw} l="Ruota 90° sx" />
+            <Big onClick={() => set("rotation", a.rotation + 90)} I={RotateCw} l="Ruota 90° dx" />
+            <Big onClick={() => set("flipH", !a.flipH)} I={FlipHorizontal} l="Rifletti orizz." on={a.flipH} />
+            <Big onClick={() => set("flipV", !a.flipV)} I={FlipVertical} l="Rifletti vert." on={a.flipV} />
+          </div>
+          <Hint>Trascina angoli e lati per ridimensionare, l'interno per spostare. Puoi riaprire il ritaglio e modificarlo quando vuoi.</Hint>
+        </>
       );
-      case "orient": return (
-        <div className="grid grid-cols-2 gap-2">
-          <Big onClick={() => set("rotation", a.rotation - 90)} I={RotateCcw} l="Ruota 90° sx" />
-          <Big onClick={() => set("rotation", a.rotation + 90)} I={RotateCw} l="Ruota 90° dx" />
-          <Big onClick={() => set("flipH", !a.flipH)} I={FlipHorizontal} l="Rifletti orizz." on={a.flipH} />
-          <Big onClick={() => set("flipV", !a.flipV)} I={FlipVertical} l="Rifletti vert." on={a.flipV} />
-        </div>
-      );
-      case "exposure": return <>{S("Esposizione", "exposure", -3, 3, 0.01)}<Hint>Le alte luci vengono compresse dolcemente: niente bianchi bruciati.</Hint></>;
-      case "contrast": return S("Contrasto", "contrast", -100, 100);
-      case "lights": return <>{S("Alte luci", "highlight", -100, 100)}{S("Ombre", "shadow", -100, 100)}</>;
-      case "wb2": return <>{S("Bianchi", "white", -100, 100)}{S("Neri", "black", -100, 100)}</>;
-      case "curves": return <CurveEditor pts={a.curvePts} hist={props.hist} onChange={(p) => set("curvePts", p)} />;
-      case "levels": return (
+      case "light": return (
         <>
-          <Histogram hist={props.hist} />
+          {S("Esposizione", "exposure", -3, 3, 0.01)}
+          {S("Contrasto", "contrast", -100, 100)}
+          {S("Alte luci", "highlight", -100, 100)}
+          {S("Ombre", "shadow", -100, 100)}
+          {S("Bianchi", "white", -100, 100)}
+          {S("Neri", "black", -100, 100)}
+        </>
+      );
+      case "curves": return (
+        <>
+          <CurveEditor pts={a.curvePts} hist={props.hist} onChange={(p) => set("curvePts", p)} />
+          <div className="pt-1 text-xs font-medium">Livelli</div>
           {S("Nero input", "lvBlack", 0, 120)}{S("Gamma", "lvGamma", 0.3, 3, 0.01)}{S("Bianco input", "lvWhite", 135, 255)}
         </>
       );
-      case "wb": return (
+      case "color": return (
         <>
           <div className="flex gap-1">
-            <select className="sel" value={a.wbMode} onChange={(e) => {
+            <select aria-label="Bilanciamento del bianco" className="sel" value={a.wbMode} onChange={(e) => {
               const m = e.target.value as WbMode;
               if (m === "auto") return props.onAutoWb();
               setAdjust((x) => ({ ...x, wbMode: m, ...(m in WB_PRESETS ? { kelvin: WB_PRESETS[m as keyof typeof WB_PRESETS], tint: 0 } : {}) }));
@@ -136,23 +132,20 @@ export function DevelopPanel(props: {
               <option value="cloudy">Nuvoloso</option><option value="shade">Ombra</option><option value="tungsten">Tungsteno</option>
               <option value="fluorescent">Fluorescente</option><option value="flash">Flash</option><option value="custom">Personalizzato</option>
             </select>
-            <button title="Auto" onClick={props.onAutoWb} className="rounded border border-border px-2"><Pipette className="h-3.5 w-3.5" /></button>
+            <button title="Auto" aria-label="Bilanciamento automatico" onClick={props.onAutoWb} className="rounded border border-border px-2"><Pipette className="h-3.5 w-3.5" /></button>
           </div>
           {S("Temperatura", "kelvin", 2000, 12000, 10, "linear-gradient(90deg,hsl(225 80% 55%),hsl(0 0% 85%),hsl(45 90% 55%))")}
           {S("Tinta", "tint", -100, 100, 1, "linear-gradient(90deg,hsl(120 60% 45%),hsl(0 0% 85%),hsl(310 65% 58%))")}
+          {S("Vividezza", "vibrance", -100, 100)}
+          {S("Saturazione", "saturation", -100, 100)}
+          <div className="pt-1 text-xs font-medium">Ruote colore</div>
+          <div className="grid grid-cols-3 gap-2">
+            {([["Ombre", "cbShadows"], ["Medi", "cbMid"], ["Alte luci", "cbHigh"]] as const).map(([l, k]) => (
+              <ColorWheel key={k} label={l} value={a[k]} onChange={(v) => set(k, v)} />
+            ))}
+          </div>
         </>
       );
-      case "vib": return <>{S("Vividezza", "vibrance", -100, 100)}{S("Saturazione", "saturation", -100, 100)}</>;
-      case "wheels": return (
-        <div className="grid grid-cols-3 gap-2">
-          {([["Ombre", "cbShadows"], ["Medi", "cbMid"], ["Alte luci", "cbHigh"]] as const).map(([l, k]) => (
-            <ColorWheel key={k} label={l} value={a[k]} onChange={(v) => set(k, v)} />
-          ))}
-        </div>
-      );
-      case "texture": return S("Texture", "texture", -100, 100);
-      case "clarity": return S("Chiarezza", "clarity", -100, 100);
-      case "dehaze": return S("Rimozione foschia", "dehaze", -100, 100);
       case "detail": return (
         <DetailAi a={a} set={(p) => setAdjust((x) => ({ ...x, ...p }))} S={S} getFull={props.getFull} classic={<>
           {S("Fattore", "sharpAmount", 0, 150)}
@@ -162,6 +155,19 @@ export function DevelopPanel(props: {
           {S("Disturbo colore", "nrColor", 0, 100)}
           <Hint>Ingrandisci al 100% per valutare. La mascheratura limita la nitidezza ai bordi e protegge cielo e pelle.</Hint>
         </>} />
+      );
+      case "fx": return (
+        <>
+          {S("Texture", "texture", -100, 100)}
+          {S("Chiarezza", "clarity", -100, 100)}
+          {S("Rimozione foschia", "dehaze", -100, 100)}
+          {S("Vignettatura", "vigAmount", -3, 3, 0.01)}
+          <div className="flex gap-1">
+            {(["elliptic", "circular"] as const).map((m) => (
+              <button key={m} onClick={() => set("vigMethod", m)} className={`rounded border px-2 py-1 text-xs ${a.vigMethod === m ? "border-primary bg-primary/20" : "border-border bg-secondary"}`}>{m === "elliptic" ? "Ellittica" : "Circolare"}</button>
+            ))}
+          </div>
+        </>
       );
       case "mask": {
         const b = props.brush, m = a.mask;
@@ -182,52 +188,50 @@ export function DevelopPanel(props: {
           </>
         );
       }
-      case "vig": return (
-        <>
-          {S("Quantità", "vigAmount", -3, 3, 0.01)}
-          <div className="flex gap-1">
-            {(["elliptic", "circular"] as const).map((m) => (
-              <button key={m} onClick={() => set("vigMethod", m)} className={`rounded border px-2 py-1 text-xs ${a.vigMethod === m ? "border-primary bg-primary/20" : "border-border bg-secondary"}`}>{m === "elliptic" ? "Ellittica" : "Circolare"}</button>
-            ))}
-          </div>
-        </>
-      );
     }
-  })();
+  };
+
+  const changed = (keys: (keyof Adjust)[]) => keys.some((k) => JSON.stringify(a[k]) !== JSON.stringify(defaultAdjust[k]));
+  const head = (id: SectionId, label: string, I: any, extra?: ReactNode, dirty?: boolean) => (
+    <div className="flex items-center pr-2">
+      <button aria-expanded={open.includes(id)} onClick={() => toggle(id)} className="flex min-w-0 flex-1 items-center gap-2 px-3 py-2.5 text-left text-[13px] font-semibold hover:bg-accent/50">
+        <ChevronDown className={`h-4 w-4 shrink-0 text-muted-foreground transition-transform ${open.includes(id) ? "" : "-rotate-90"}`} />
+        <I className="h-4 w-4 shrink-0" strokeWidth={1.7} />
+        <span className="truncate">{label}</span>
+        {dirty && <span title="Modificato" className="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" />}
+      </button>
+      {extra}
+    </div>
+  );
 
   const content = (
     <>
-      {/* Area tabs */}
-      <div className="flex items-center border-b border-border bg-secondary/40">
-        {AREAS.map((x) => (
-          <button key={x.id} onClick={() => setArea(x.id)} className={`flex-1 border-b-2 px-1 py-2 text-xs font-medium ${area === x.id ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}>{x.label}</button>
-        ))}
-        <button onClick={props.onClose} title="Chiudi pannello" className="px-2 text-muted-foreground hover:text-foreground"><X className="h-4 w-4" /></button>
-      </div>
-      {/* Tool tiles (Photoshop "Regolazioni singole") */}
-      <div className="grid grid-cols-3 gap-0.5 border-b border-border p-1.5">
-        {cur.tools.map((x) => (
-          <button key={x.id} onClick={() => setTool((o) => ({ ...o, [area]: x.id }))}
-            className={`flex flex-col items-center gap-1 rounded px-1 py-1.5 text-[11px] leading-tight ${tool[area] === x.id ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"}`}>
-            <x.I className="h-5 w-5" strokeWidth={1.5} />{x.label}
-          </button>
-        ))}
-      </div>
-      {/* Only the selected tool */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3 text-sm">
-        {!props.hasImage ? <p className="text-xs text-muted-foreground">Apri un'immagine per usare le regolazioni.</p> : (
-          <div className="space-y-2.5">
-            <div className="flex items-center gap-1">
-              <span className="flex-1 text-[13px] font-medium">{t.label}</span>
-              {t.id === "exposure" && <HBtn title="Auto" onClick={props.onAutoExposure}><Wand2 className="h-3.5 w-3.5" /></HBtn>}
-              <HBtn title="Ripristina strumento" onClick={() => reset(t.keys)}><RotateCcw className="h-3.5 w-3.5" /></HBtn>
+      {props.info && (
+        <section className="border-b border-border">
+          {props.info.summary.length > 0 && (
+            <div className="px-3 pt-2 text-[11px] text-muted-foreground">
+              {props.info.summary.map((l) => <div key={l} className="truncate" title={l}>{l}</div>)}
             </div>
-            {body}
-          </div>
-        )}
-      </div>
+          )}
+          {head("info", "Informazioni", Info)}
+          {open.includes("info") && <div className="border-t border-border">{props.info.content}</div>}
+        </section>
+      )}
+      {SECTIONS.map((x) => (
+        <section key={x.id} aria-label={x.label} className="border-b border-border">
+          {head(x.id, x.label, x.I, open.includes(x.id) && props.hasImage && <>
+            {x.id === "light" && <HBtn title="Esposizione automatica" onClick={props.onAutoExposure}><Wand2 className="h-3.5 w-3.5" /></HBtn>}
+            <HBtn title={`Ripristina ${x.label}`} onClick={() => (x.id === "mask" ? props.onClearMask() : reset(x.keys))}><RotateCcw className="h-3.5 w-3.5" /></HBtn>
+          </>, changed(x.keys))}
+          {open.includes(x.id) && (
+            <div className="space-y-2.5 px-3 pb-3 text-sm">
+              {props.hasImage ? body(x.id) : <p className="text-xs text-muted-foreground">Apri un'immagine per usare le regolazioni.</p>}
+            </div>
+          )}
+        </section>
+      ))}
       <UserPresets adjust={a} onApply={(next) => setAdjust(() => next)} disabled={!props.hasImage} />
-      <button onClick={props.onResetAll} className="m-2 rounded-md border border-border py-1.5 text-xs hover:bg-accent">Ripristina tutte le regolazioni</button>
+      <button onClick={props.onResetAll} className="m-2 shrink-0 rounded-md border border-border py-1.5 text-xs hover:bg-accent">Ripristina tutte le regolazioni</button>
     </>
   );
 
@@ -235,29 +239,30 @@ export function DevelopPanel(props: {
     return (
       <div onPointerDown={(e) => e.stopPropagation()} style={{ height: `${h}vh` }}
         className="fixed inset-x-2 bottom-16 z-50 flex flex-col overflow-hidden rounded-xl border border-border bg-card/95 shadow-2xl backdrop-blur">
-        <div className="flex touch-none items-center justify-center gap-3 py-1"
+        <div className="flex touch-none items-center justify-center gap-3 border-b border-border py-1"
           onPointerDown={(e) => { (e.target as Element).setPointerCapture(e.pointerId); drag.current = { y: e.clientY, h }; }}
           onPointerMove={(e) => { const d = drag.current; if (d) setH(Math.min(80, Math.max(18, d.h - ((e.clientY - d.y) / window.innerHeight) * 100))); }}
           onPointerUp={() => { drag.current = null; }}>
           <button aria-label="Rimpicciolisci" onClick={() => setH((v) => Math.max(18, v - 20))} className="p-1 text-muted-foreground"><ChevronDown className="h-4 w-4" /></button>
           <span className="h-1.5 w-12 rounded-full bg-muted-foreground/50" />
           <button aria-label="Ingrandisci" onClick={() => setH((v) => Math.min(80, v + 20))} className="p-1 text-muted-foreground"><ChevronUp className="h-4 w-4" /></button>
+          <button aria-label="Chiudi pannello" title="Chiudi pannello" onClick={props.onClose} className="ml-2 p-1 text-muted-foreground"><X className="h-4 w-4" /></button>
         </div>
-        {content}
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">{content}</div>
       </div>
     );
   }
   return (
-    <aside onPointerDown={(e) => e.stopPropagation()} className="flex w-80 shrink-0 flex-col overflow-hidden rounded-lg border border-border bg-card">
+    <aside aria-label="Strumenti di sviluppo" onPointerDown={(e) => e.stopPropagation()} className="hidden w-80 shrink-0 flex-col overflow-hidden rounded-lg border border-border bg-card md:flex">
       <div className="border-b border-border p-2"><Histogram hist={props.hist} /></div>
-      {content}
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">{content}</div>
     </aside>
   );
 }
 
 function Hint({ children }: { children: ReactNode }) { return <p className="text-[11px] text-muted-foreground">{children}</p>; }
 function HBtn({ children, title, onClick }: { children: ReactNode; title: string; onClick: () => void }) {
-  return <button title={title} onClick={onClick} className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground">{children}</button>;
+  return <button title={title} aria-label={title} onClick={onClick} className="shrink-0 rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground">{children}</button>;
 }
 function Big({ I, l, onClick, on }: { I: any; l: string; onClick: () => void; on?: boolean }) {
   return (

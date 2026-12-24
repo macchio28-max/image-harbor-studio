@@ -39,12 +39,15 @@ import { FtpDialog } from "./FtpDialog";
 import { CameraImport, camMeta, takePendingCatalog } from "./CameraImport";
 import { CatalogsDialog } from "./CatalogsDialog";
 import { type Catalog, CATALOG_ROOT_KEY, addToCatalog, loadActiveCatalog, loadCatalogs, replaceCatalog, saveCatalogs, storeActiveCatalog, syncCatalogTags } from "./catalogs";
-import { BookOpen } from "lucide-react";
+import { BookOpen, History as RecentIcon } from "lucide-react";
 import { convertFile } from "./convert";
 import { stripBlob } from "./sanitize";
 import { ContactSheet } from "./ContactSheet";
 import { PhotoRating } from "./PhotoRating";
 import { ProvenancePanel } from "./ProvenancePanel";
+import { Quick, Ribbon, Tool } from "./Ribbon";
+import { RecentDialog, RecentList } from "./RecentSessions";
+import { canRead, describePick, filesFromFolder, forgetSession, loadRecent, loadResume, readHandles, rememberSession, storeHandles, storeResume, type Recent } from "./recent";
 import { type CullItem, type CullFilter, IMAGE_RE, readCull, readCullTags, applyFilter } from "./culling";
 import { attachSidecars, rememberRating } from "./ratings";
 import { exportSidecars } from "./xmp-export";
@@ -377,7 +380,10 @@ export function LomaViewer() {
   const setSession = (update: CompareItem[] | ((items: CompareItem[]) => CompareItem[])) => setCollections(previous => ({ ...previous, [active]: typeof update === "function" ? update(previous[active]) : update }));
   const [curId, setCurId] = useState<string | null>(null);
   const [filter, setFilter] = useState<CullFilter>({ kind: "all", minStars: 0 });
-  const [stripOpen, setStripOpen] = useState(false);
+  // Strip is the default view; closing it is remembered.
+  const [stripOpen, setStripOpen] = useState(true);
+  useEffect(() => { setStripOpen(localStorage.getItem("loma.strip") !== "0"); }, []);
+  const toggleStrip = (on: boolean) => { setStripOpen(on); localStorage.setItem("loma.strip", on ? "1" : "0"); };
   const [view, setView] = useState<"loupe" | "grid">("loupe");
   const [mob, setMob] = useState(false);
   useEffect(() => setMob(isTouchDevice()), []);
@@ -505,7 +511,7 @@ export function LomaViewer() {
       setSession(previous => [...previous, { id, file: img.file, thumb: null, rating: 0, locked: false, flagged: false, folder: "Immagini" }]);
       setCurId(id);
     }
-    setView("loupe"); setStripOpen(false); setCompare(previous => !previous);
+    setView("loupe"); setCompare(previous => !previous);
   };
   const transferCompare = (from: CompareSide, to: CompareSide, id: string) => {
     const before = collectionsRef.current;
@@ -528,18 +534,18 @@ export function LomaViewer() {
     onTransfer={transferCompare} onImport={files => { void addCompareFiles(files, side); }} onPick={id => pickCompare(side, id)} onRemove={id => removeCompare(side, id)}
     onCloud={() => { cloudSide.current = side; setCloudHub("import"); }}>{children}</CompareWorkspace>;
 
-  const importFiles = async (list: FileList | null) => {
+  const importFiles = async (list: FileList | File[] | null) => {
     if (compare) return addCompareFiles(Array.from(list ?? []), cloudSide.current ?? activeRef.current);
     attachSidecars(Array.from(list ?? []));
     const files = Array.from(list ?? []).filter((f) => IMAGE_RE.test(f.name))
       .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
     if (!files.length) { notify("Nessuna foto trovata."); return; }
     setLoadedCatalog(null); // a plain folder/file import is not part of a catalog
+    storeResume(null); // recordPick sets it again for folders and selections the user chose
     session.forEach((s) => s.thumb && URL.revokeObjectURL(s.thumb));
     const base: CullItem[] = files.map((file, i) => ({ id: `${i}-${file.name}`, file, thumb: null, rating: 0, locked: false, flagged: false }));
     setSession(base);
-    setStripOpen(false);
-    setView(files.length > 1 ? "grid" : "loupe");
+    setView("loupe");
     setCurId(base[0]!.id);
     openFile(base[0]!.file);
     notify(`Importate ${files.length} foto.`);
@@ -571,6 +577,103 @@ export function LomaViewer() {
     }
   };
 
+  // ---------- Recent sessions: folders, selections and catalogs that can be opened again ----------
+  const [recent, setRecent] = useState<Recent[]>([]);
+  const [recentOpen, setRecentOpen] = useState(false);
+  useEffect(() => setRecent(loadRecent()), []);
+  useEffect(() => { (window as any).lomaDesktop?.setMenuRecent?.(recent.map((r) => ({ id: r.id, name: r.name }))); }, [recent]);
+  const diskPath = (f: File) => String((window as any).lomaDesktop?.getPathForFile?.(f) || "");
+  // Chrome/Edge on a computer can keep access to a chosen folder; elsewhere the classic file window is used.
+  const canKeepAccess = () => !(window as any).lomaDesktop && !isTouchDevice() && "showDirectoryPicker" in window && window.self === window.top;
+  const recordPick = async (files: File[], handles?: unknown[]) => {
+    if (compare) return;
+    const entry = describePick(files, diskPath, Date.now());
+    if (!entry) return;
+    if (handles?.length) {
+      try { await storeHandles(entry.id, handles); entry.handle = true; } catch { /* listed without one-click reopening */ }
+    }
+    setRecent(rememberSession(entry));
+  };
+  const takePick = (files: File[], handles?: unknown[]) => { void importFiles(files); void recordPick(files, handles); };
+  const openFolder = async () => {
+    if (!canKeepAccess()) return folderInput.current?.click();
+    try {
+      const dir = await (window as any).showDirectoryPicker({ id: "loma-foto", mode: "read" });
+      takePick(await filesFromFolder(dir), [dir]);
+    } catch (e) {
+      if ((e as Error)?.name !== "AbortError") sonnerToast.error("Cartella non leggibile", { duration: 6000 });
+    }
+  };
+  const openMany = async () => {
+    if (!canKeepAccess()) return multiInput.current?.click();
+    try {
+      const handles = await (window as any).showOpenFilePicker({ id: "loma-foto", multiple: true, types: [{ description: "Foto", accept: { "image/*": ACCEPT.split(",").filter((x) => x.startsWith(".")).concat(".jpg", ".jpeg", ".png", ".webp") } }] });
+      takePick(await Promise.all(handles.map((h: any) => h.getFile() as Promise<File>)), handles);
+    } catch (e) {
+      if ((e as Error)?.name !== "AbortError") sonnerToast.error("Foto non leggibili", { duration: 6000 });
+    }
+  };
+  const restoreEntry = useRef<Recent | null>(null);
+  // `ask` is true after a click: only then may the browser show its permission question.
+  const openRecent = async (r: Recent, ask = true) => {
+    setRecentOpen(false);
+    if (r.kind === "catalog") {
+      const cat = loadCatalogs().find((c) => `catalog:${c.id}` === r.id);
+      if (!cat) { setRecent(forgetSession(r.id)); notify("Questo catalogo non è più nell'elenco."); return; }
+      void openCatalog(cat);
+      return;
+    }
+    const desk = (window as any).lomaDesktop;
+    if (desk?.restore && (r.dir || r.paths)) {
+      restoreEntry.current = r;
+      const res = await desk.restore({ dir: r.dir ?? "", paths: r.paths ?? [] }).catch(() => null);
+      if (!res?.ok) { restoreEntry.current = null; sonnerToast.error(`«${r.name}» non trovata: controlla che il disco o la scheda siano collegati.`, { duration: 8000 }); }
+      return;
+    }
+    if (r.handle) {
+      const handles = await readHandles(r.id);
+      if (handles.length) {
+        try {
+          const files: File[] = [];
+          for (const h of handles) {
+            if (!(await canRead(h, ask))) { if (ask) notify("Serve il permesso di leggere le foto per riaprirle."); return; }
+            if (h.kind === "directory") files.push(...(await filesFromFolder(h)));
+            else files.push(await h.getFile());
+          }
+          takePick(files, handles);
+        } catch {
+          if (ask) sonnerToast.error(`«${r.name}» non trovata: controlla che il disco o la scheda siano collegati.`, { duration: 8000 });
+        }
+        return;
+      }
+    }
+    if (!ask) return;
+    sonnerToast.info(desk ? "Per riaprirla in un clic serve la nuova app per computer: per ora scegli di nuovo le foto." : `Questo browser non permette di riaprire da solo: scegli di nuovo «${r.name}».`, { duration: 8000 });
+    if (r.kind === "folder") folderInput.current?.click(); else multiInput.current?.click();
+  };
+  // Desktop app: the files of a recent session arrive here from the system, read only when shown.
+  const restored = (list: File[]) => {
+    const r = restoreEntry.current; restoreEntry.current = null;
+    if (!r || !list.length) return;
+    if (r.dir) for (const f of list) {
+      const rel = `${r.name}${diskPath(f).slice(r.dir.length).replace(/\\/g, "/")}`;
+      try { Object.defineProperty(f, "webkitRelativePath", { value: rel, configurable: true }); } catch { /* keep the name */ }
+    }
+    takePick(list);
+  };
+  // At start the last folder or selection comes back by itself when no permission question is needed
+  // (catalogs are reopened by their own rule below).
+  const openRecentRef = useRef(openRecent); openRecentRef.current = openRecent;
+  useEffect(() => {
+    if (loadActiveCatalog()) return;
+    const t = setTimeout(() => {
+      if (collectionsRef.current.A.length || collectionsRef.current.B.length || hasImg.current) return;
+      const r = loadRecent().find((x) => x.id === loadResume());
+      if (r && r.kind !== "catalog") void openRecentRef.current(r, false);
+    }, 1500);
+    return () => clearTimeout(t);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   // Desktop: photos opened from Finder/Explorer (double-click or "Apri con").
   const makeUploadFiles = async (k: "developed" | "original" | "clean"): Promise<File[]> => {
             const sel = multiFiles();
@@ -595,7 +698,6 @@ export function LomaViewer() {
     if (!session.length) { const dt = new DataTransfer(); files.forEach((f) => dt.items.add(f)); return importRef.current(dt.files); }
     const add: CullItem[] = files.map((file) => ({ id: `ftp${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${file.name}`, file, thumb: null, rating: 0, locked: false, flagged: false }));
     setSession((s) => [...s, ...add]);
-    setView("grid");
     notify(add.length > 1 ? `${add.length} foto ricevute via FTP` : `Ricevuta via FTP: ${add[0]!.file.name}`);
     for (const c of add) {
       const [t, r] = await Promise.all([readCullTags(c.file, { light: true }).catch(() => ({})), readCull(c.file, { light: true }).catch(() => ({}) as Partial<CullItem>)]);
@@ -621,7 +723,7 @@ export function LomaViewer() {
   // Tablet/phone: every "Importa" entry opens LoMa's own import (catalogs, exact stars), never Android's file picker.
   const openImport = () => {
     if ((window as any).LomaAndroid || isTouchDevice()) { setCamTarget(catalogRef.current); setCamOpen(true); }
-    else folderInput.current?.click();
+    else void openFolder();
   };
   const reopenHint = () => ((window as any).LomaAndroid
     ? "Per riaprire i cataloghi sul tablet serve la nuova APK."
@@ -640,9 +742,8 @@ export function LomaViewer() {
     });
     if (replace) {
       collectionsRef.current[activeRef.current].forEach((s) => s.thumb?.startsWith("blob:") && URL.revokeObjectURL(s.thumb));
-      setSession(add); setStripOpen(false); setMulti(new Set()); setCurId(add[0]!.id); openFile(add[0]!.file);
+      setSession(add); setView("loupe"); setMulti(new Set()); setCurId(add[0]!.id); openFile(add[0]!.file);
     } else setSession((s) => [...s, ...add]);
-    setView("grid");
     let next = 0;
     const worker = async () => {
       while (next < add.length) {
@@ -654,6 +755,7 @@ export function LomaViewer() {
     };
     await Promise.all([worker(), worker(), worker()]);
   };
+  const noteCatalog = (cat: Catalog) => setRecent(rememberSession({ id: `catalog:${cat.id}`, kind: "catalog", name: cat.name, count: cat.photos.length, opened: Date.now() }));
   const openCatalog = async (cat: Catalog, skip: string[] = []) => {
     const backend = catalogBackend();
     const w = window as any;
@@ -669,6 +771,7 @@ export function LomaViewer() {
         setLoadedCatalog(null);
         sonnerToast.error(error || `Nessuna foto trovata nella cartella di «${cat.name}». Controlla la cartella di destinazione nella finestra Importa.`, { duration: 8000 });
       };
+      noteCatalog(cat);
       w.LomaAndroid.catOpen(cat.folder, JSON.stringify(skip));
       return;
     }
@@ -688,6 +791,7 @@ export function LomaViewer() {
       }
       sonnerToast.dismiss(tid);
       if (!files.length) { if (!append) { setLoadedCatalog(null); sonnerToast.error(`Nessuna foto trovata nella cartella di «${cat.name}».`, { duration: 8000 }); } return; }
+      noteCatalog(cat);
       await addCatalogFiles(files, !append);
     } catch (e) {
       sonnerToast.dismiss(tid);
@@ -711,6 +815,7 @@ export function LomaViewer() {
     }
     const same = !!cat && catalogRef.current === cat.id && collectionsRef.current[activeRef.current].length > 0;
     setLoadedCatalog(cat?.id ?? null);
+    if (cat) noteCatalog(cat);
     sonnerToast.success(cat ? `${files.length} foto importate in «${cat.name}»` : `${files.length} foto importate`, { duration: QUICK_MS });
     const adding = addCatalogFiles(files, !same);
     // Catalog reopened by importing into it after a restart: bring back the photos imported earlier too.
@@ -1084,8 +1189,8 @@ export function LomaViewer() {
       e.preventDefault(); travel(k === "y" || e.shiftKey ? 1 : -1); return;
     }
     if (t?.closest?.("input,textarea,select,[contenteditable]")) return;
-    if (e.key.toLowerCase() === "g" && !e.ctrlKey && !e.metaKey && session.length) { e.preventDefault(); setStripOpen(false); setView("grid"); return; }
-    if (e.key === "Escape" && view === "loupe" && session.length > 1 && !document.fullscreenElement) { e.preventDefault(); setStripOpen(false); setView("grid"); return; }
+    if (e.key.toLowerCase() === "g" && !e.ctrlKey && !e.metaKey && session.length) { e.preventDefault(); setView("grid"); return; }
+    if (e.key === "Escape" && view === "loupe" && session.length > 1 && !document.fullscreenElement) { e.preventDefault(); setView("grid"); return; }
     if ((e.key.toLowerCase() === "e" || e.key === "Enter") && view === "grid" && !e.ctrlKey && !e.metaKey) { e.preventDefault(); openLoupe(); return; }
     if (e.key === "ArrowRight") { e.preventDefault(); step(1); }
     else if (e.key === "ArrowLeft") { e.preventDefault(); step(-1); }
@@ -1329,6 +1434,7 @@ export function LomaViewer() {
     if (other?.img?.url.startsWith("blob:")) URL.revokeObjectURL(other.img.url);
     if (img?.url?.startsWith("blob:")) URL.revokeObjectURL(img.url);
     setLoadedCatalog(null);
+    storeResume(null); // closed on purpose: not reopened by itself, still listed in Recenti
     setMulti(new Set()); setCollections({ A: [], B: [] }); activeRef.current = "A";
     setImg(null); setCurId(null); setView("loupe"); setCompare(false); setOther(null); setActive("A");
     setAdjust(defaultAdjust); setCrop(null); setSel(null); setScale(1); setOff({ x: 0, y: 0 }); setHist(null);
@@ -1710,6 +1816,28 @@ export function LomaViewer() {
     notify("Ritaglio applicato.");
   };
 
+  // Desktop app menu (File / Modifica / Visualizza): electron/main.cjs calls this as a user click.
+  const menuRef = useRef<(cmd: string, arg?: string) => void>(() => {});
+  menuRef.current = (cmd, arg) => {
+    const typing = !!document.activeElement?.closest("input[type=text],input[type=number],textarea,[contenteditable]");
+    if (cmd === "openFiles") void openMany();
+    else if (cmd === "openFolder") void openFolder();
+    else if (cmd === "import") { setCamTarget(catalogRef.current); setCamOpen(true); }
+    else if (cmd === "catalogs") setCatalogsOpen(true);
+    else if (cmd === "recent") { const r = recent.find((x) => x.id === arg); if (r) void openRecent(r); }
+    else if (cmd === "save") void save();
+    else if (cmd === "exportXmp") void exportXmp();
+    else if (cmd === "close") closeAll();
+    else if (cmd === "undo") { if (typing) document.execCommand("undo"); else travel(-1); }
+    else if (cmd === "redo") { if (typing) document.execCommand("redo"); else travel(1); }
+    else if (cmd === "strip") toggleStrip(!stripOpen);
+    else if (cmd === "grid") { if (view === "grid") openLoupe(); else if (session.length) setView("grid"); }
+  };
+  useEffect(() => {
+    (window as any).__lomaMenu = (cmd: string, arg?: string) => menuRef.current(cmd, arg);
+    return () => { delete (window as any).__lomaMenu; };
+  }, []);
+
   const m: any = img?.meta ?? {};
   const lat = m.latitude as number | undefined, lon = m.longitude as number | undefined;
   const transform = `translate(${off.x}px, ${off.y}px) scale(${scale})`;
@@ -1794,7 +1922,7 @@ export function LomaViewer() {
                 {isFull ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
               </button>
               {!compare && session.length > 1 && view === "loupe" && (
-                <button onClick={() => { if (document.fullscreenElement) document.exitFullscreen?.(); setStripOpen(false); setView("grid"); }} title="Torna alla griglia (Esc)"
+                <button onClick={() => { if (document.fullscreenElement) document.exitFullscreen?.(); setView("grid"); }} title="Torna alla griglia (Esc)"
                   className="inline-flex items-center gap-1 rounded-md bg-background/40 p-1.5 text-xs text-foreground/70 opacity-60 backdrop-blur transition hover:bg-background/80 hover:text-foreground hover:opacity-100">
                   <LayoutGrid className="h-4 w-4" /> Griglia
                 </button>
@@ -1806,8 +1934,8 @@ export function LomaViewer() {
             </div>
           )}
           {!img ? (
-            <div className="flex h-full flex-col items-center justify-center text-center">
-              <Images className="h-40 w-40 text-muted-foreground/60" strokeWidth={1.2} />
+            <div className="flex h-full flex-col items-center justify-center overflow-y-auto py-3 text-center">
+              <Images className={`${recent.length ? "h-20 w-20" : "h-40 w-40"} shrink-0 text-muted-foreground/60`} strokeWidth={1.2} />
               <h2 className="mt-4 text-2xl font-medium">Nessuna immagine caricata</h2>
               <p className="mt-2 max-w-xs text-muted-foreground">
                 Apri un'immagine o trascinala qui per visualizzarla in LoMa Viewer
@@ -1818,11 +1946,17 @@ export function LomaViewer() {
               >
                 <FolderOpen className="h-5 w-5" /> Apri immagine...
               </button>
-              <div className="mt-3 flex gap-2">
+              <div className="mt-3 flex flex-wrap justify-center gap-2 px-2">
                 <button onClick={openImport} className="rounded-lg bg-secondary px-4 py-2 text-sm hover:bg-accent">Importa Scheda / Cartella</button>
                 <button onClick={() => setCloudHub("import")} className="rounded-lg bg-secondary px-4 py-2 text-sm hover:bg-accent">Importa da Cloud</button>
-                <button onClick={() => multiInput.current?.click()} className="rounded-lg bg-secondary px-4 py-2 text-sm hover:bg-accent">Apri Multipli</button>
+                <button onClick={() => void openMany()} className="rounded-lg bg-secondary px-4 py-2 text-sm hover:bg-accent">Apri Multipli</button>
               </div>
+              {recent.length > 0 && (
+                <div className="mt-6 max-h-[35%] w-full max-w-md overflow-y-auto px-3">
+                  <h3 className="mb-2 text-sm font-semibold">Riprendi una sessione recente</h3>
+                  <RecentList items={recent.slice(0, 4)} onOpen={(r) => void openRecent(r)} />
+                </div>
+              )}
             </div>
           ) : (
             <>
@@ -1836,7 +1970,7 @@ export function LomaViewer() {
                     <canvas ref={preview} aria-label={img.file.name} style={{ display: isNeutral(adjust) ? "none" : "block", width: img.w, height: img.h, imageRendering: scale >= 2 ? "pixelated" : "auto" }} />
                     <canvas ref={maskCv} aria-label="Maschera pennello" className="absolute left-0 top-0"
                       onPointerDown={brushDown} onPointerMove={brushMove} onPointerUp={brushUp} onPointerCancel={brushUp}
-                      style={{ width: img.w, height: img.h, touchAction: "none", pointerEvents: brush.on && toolsOpen && !cropping ? "auto" : "none", cursor: brush.on ? "crosshair" : undefined, display: (brush.on && toolsOpen) || brush.overlay ? "block" : "none" }} />
+                      style={{ width: img.w, height: img.h, touchAction: "none", pointerEvents: brush.on && !cropping ? "auto" : "none", cursor: brush.on ? "crosshair" : undefined, display: brush.on || brush.overlay ? "block" : "none" }} />
                   </div>
                 </div>
               </div>
@@ -1922,6 +2056,89 @@ export function LomaViewer() {
           )}
         </main>);
 
+  const infoSections = (
+    <>
+      <Section icon={<Info className="h-5 w-5" />} title="Informazioni immagine">
+        <div className="flex gap-3">
+          <div className="flex h-20 w-32 shrink-0 items-center justify-center overflow-hidden rounded-md bg-muted">
+            {img ? <img src={img.url} alt="" className="h-full w-full object-cover" /> : <Images className="h-8 w-8 text-muted-foreground" />}
+          </div>
+          <div className="min-w-0 text-sm">
+            <div className="truncate font-medium">{img?.file.name ?? "Nessuna immagine"}</div>
+            <div className="text-muted-foreground">{img ? `${img.w} × ${img.h}` : "-"}</div>
+            <div className="text-muted-foreground">{img ? formatBytes(img.file.size) : "-"}</div>
+            <div className="text-muted-foreground">{img ? (m.Model ?? "Nessun dato EXIF") : "-"}</div>
+          </div>
+        </div>
+      </Section>
+      <Section icon={<Camera className="h-5 w-5" />} title="Dati di scatto (EXIF)">
+        <Rows rows={[
+          ["Fotocamera", [m.Make, m.Model].filter(Boolean).join(" ")],
+          ["Obiettivo", m.LensModel ?? m.Lens],
+          ["Lunghezza focale", m.FocalLength && `${m.FocalLength} mm`],
+          ["Tempo di esposizione", exposure(m.ExposureTime)],
+          ["Diaframma", m.FNumber && `f/${m.FNumber}`],
+          ["ISO", m.ISO ?? m.ISOSpeedRatings],
+          ["Compensazione exp.", m.ExposureCompensation != null && `${m.ExposureCompensation} EV`],
+          ["Modalità di scatto", m.ExposureProgram],
+          ["Modalità misurazione", m.MeteringMode],
+          ["Bilanciamento bianco", m.WhiteBalance],
+          ["Flash", m.Flash],
+        ]} />
+      </Section>
+      <Section icon={<MapPin className="h-5 w-5" />} title="Posizione (GPS)">
+        <Rows rows={[
+          ["Latitudine", lat?.toFixed(6)],
+          ["Longitudine", lon?.toFixed(6)],
+          ["Località", m.City ?? m.Location ?? m.Sublocation],
+        ]} />
+        <div className="mt-2 overflow-hidden rounded-md bg-muted">
+          {lat != null && lon != null ? (
+            <a href={`https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=15/${lat}/${lon}`} target="_blank" rel="noreferrer">
+              <iframe
+                title="Mappa"
+                className="pointer-events-none h-36 w-full"
+                src={`https://www.openstreetmap.org/export/embed.html?bbox=${lon - 0.01},${lat - 0.006},${lon + 0.01},${lat + 0.006}&marker=${lat},${lon}`}
+              />
+            </a>
+          ) : (
+            <div className="flex h-20 flex-col items-center justify-center text-sm text-muted-foreground">
+              <MapPin className="h-5 w-5 text-primary" /> Nessuna posizione disponibile
+            </div>
+          )}
+        </div>
+      </Section>
+      <ProvenancePanel file={img?.file ?? null} meta={img?.meta ?? EMPTY_META} />
+      <Section icon={<FileText className="h-5 w-5" />} title="Dettagli file">
+        <Rows rows={[
+          ["Nome file", img?.file.name],
+          ["Formato", img && (img.file.type || img.file.name.split(".").pop()?.toUpperCase())],
+          ["Dimensione", img && formatBytes(img.file.size)],
+          ["Risoluzione", img && `${img.w} × ${img.h}`],
+          ["Spazio colore", m.ColorSpace ?? m.ColorSpaceData],
+          ["Profilo colore", m.ProfileDescription ?? m.ICCProfileName],
+          ["Data e ora", (m.DateTimeOriginal ?? m.CreateDate ?? (img && new Date(img.file.lastModified)))?.toLocaleString?.("it-IT")],
+        ]} />
+      </Section>
+    </>
+  );
+  const infoSummary = img ? [
+    `${img.file.name} · ${img.w} × ${img.h}`,
+    [exposure(m.ExposureTime), m.FNumber && `f/${m.FNumber}`, (m.ISO ?? m.ISOSpeedRatings) && `ISO ${m.ISO ?? m.ISOSpeedRatings}`, m.FocalLength && `${m.FocalLength} mm`].filter((x) => x && x !== "-").join(" · "),
+  ].filter(Boolean) : [];
+  const developProps = {
+    adjust, setAdjust, hist, hasImage: !!img,
+    onAutoWb: autoWb, onAutoExposure: autoExposure,
+    cropping, aspect, cropSettings, onCropSettings: changeCropSettings,
+    onAspect: (r: number | null) => { setCropSettings({ ...emptyCropSettings }); aspectSel(r); },
+    onStartCrop: startCrop, onApplyCrop: applyCrop, onCancelCrop: cancelCrop,
+    onResetCrop: () => { setCrop(null); setSel(null); setCropping(false); setCropSettings({ ...emptyCropSettings }); setAspect(null); },
+    onResetAll: () => { setAdjust(defaultAdjust); setCrop(null); setSel(null); setCropping(false); setCropSettings({ ...emptyCropSettings }); setAspect(null); },
+    onClose: () => { setToolsOpen(false); setBrush((b) => ({ ...b, on: false })); },
+    getFull: img ? fullDeveloped : undefined,
+    brush, setBrush, onClearMask: clearMask,
+  };
+
   const isMacDesk = typeof window !== "undefined" && !!(window as any).lomaDesktop && /Mac/.test(navigator.platform);
   return (
     <div className="flex h-dvh flex-col bg-toolbar text-foreground select-none">
@@ -1930,128 +2147,116 @@ export function LomaViewer() {
         <span className="truncate">{img ? img.file.name : "LoMa VIEWER"}</span>
       </div>
       {/* Toolbar */}
-      <header className="flex shrink-0 items-stretch border-b border-border bg-toolbar">
-        <div className={`drag-region flex shrink-0 items-center gap-1.5 px-2 ${isMacDesk ? "pl-[4.5rem]" : ""}`}>
-          <img src={logo.url} alt="LoMa VIEWER" className="h-8 w-8 rounded-full" />
-          <div className="leading-none">
-            <div className="text-sm font-bold tracking-tight">LoMa</div>
-            <div className="text-[9px] font-bold tracking-[0.2em] text-primary">VIEWER</div>
-          </div>
-        </div>
-        <div onClick={phone ? (e) => { if ((e.target as HTMLElement).closest("button")) setMoreOpen(false); } : undefined}
-          className={phone ? (moreOpen ? "no-drag fixed inset-x-2 bottom-16 z-50 max-h-[65vh] overflow-y-auto rounded-xl border border-border bg-card p-2 shadow-2xl" : "hidden") : "no-drag flex min-w-0 flex-1 items-stretch overflow-x-auto px-1 py-1"}>
-          <div className={phone ? "flex flex-wrap items-stretch gap-1" : "flex w-full items-stretch gap-0.5"}>
-        <Group>
-          <Tool icon={<HardDrive className="text-primary" />} label="Importa" tip="Importa scheda / cartella" onClick={openImport} />
-          <Tool icon={<Images />} label="Apri" tip="Apri più file" onClick={() => multiInput.current?.click()} />
-          <Tool icon={<GalleryHorizontal />} label="Strip" tip="Filmstrip" active={stripOpen && session.length > 0 && view !== "grid"} onClick={() => {
-            const on = !stripOpen;
-            setStripOpen(on);
-            if (on && view === "grid") openLoupe();
-          }} />
-          <Tool icon={view === "grid" ? <Square /> : <LayoutGrid />} label={view === "grid" ? "Singola" : "Griglia"} active={view === "grid"} onClick={() => {
-            if (!session.length) return notify("Importa prima più foto.");
-            if (view === "grid") return openLoupe();
-            setStripOpen(false);
-            setView("grid");
-          }} />
-          <Tool icon={<Save className="text-primary" />} label="Salva" onClick={save} />
-          <Tool icon={<MousePointer2 />} label="Area" tip="Seleziona area" active={mode === "select"} onClick={() => setMode("select")} />
-          <Tool icon={<Hand />} label="Sposta" active={mode === "move"} onClick={() => setMode("move")} />
-        </Group>
-        <Group>
-          <div className="no-drag flex shrink-0 flex-col items-center justify-center gap-0.5 px-1">
-            <div className="flex items-center gap-0.5">
-              <ZBtn onClick={() => setZoom(scale / 1.25)}><ZoomOut className="h-3.5 w-3.5" /></ZBtn>
-              <span className="w-10 text-center text-[10px] tabular-nums">{Math.round(scale * 100)}%</span>
-              <ZBtn onClick={() => setZoom(scale * 1.25)}><ZoomIn className="h-3.5 w-3.5" /></ZBtn>
-            </div>
-            <div className="flex items-center gap-0.5">
-              <ZBtn onClick={() => setZoom(1)}>1:1</ZBtn>
-              <ZBtn onClick={() => setZoom(2)}>1:2</ZBtn>
-              <ZBtn onClick={() => setZoom(3)}>1:3</ZBtn>
-              <ZBtn onClick={() => fit()}>Fit</ZBtn>
+      <Ribbon
+        phone={phone} moreOpen={moreOpen} onPicked={() => setMoreOpen(false)}
+        brand={
+          <div className={`drag-region flex shrink-0 items-center gap-1.5 px-2 ${isMacDesk ? "pl-[4.5rem]" : ""}`}>
+            <img src={logo.url} alt="LoMa VIEWER" className="h-8 w-8 rounded-full" />
+            <div className="leading-none">
+              <div className="text-sm font-bold tracking-tight">LoMa</div>
+              <div className="text-[9px] font-bold tracking-[0.2em] text-primary">VIEWER</div>
             </div>
           </div>
-          <Tool icon={<Columns2 />} label="A / B" tip="Confronta due foto" active={compare} onClick={toggleCompare} />
-          <Tool icon={<SlidersHorizontal className="text-primary" />} label="Sviluppo" tip="Pannello strumenti di sviluppo" active={toolsOpen} onClick={() => setToolsOpen((o) => !o)} />
-          <Tool icon={<Layers className="text-primary" />} label="Livelli" tip="Compositore di foto, testo e forme" active={compositionOpen} onClick={() => setCompositionOpen(true)} />
-          <Tool icon={<Camera />} label="Cattura" tip="Screenshot a risoluzione nativa" onClick={screenshot} />
-          <Tool icon={<Eraser className="text-chart-3" />} label="Pulisci" tip="Rimuovi tutti i metadati" onClick={deepClean} />
-          <div className={canUndo ? "" : "pointer-events-none opacity-40"}><Tool icon={<Undo2 />} label="Annulla" tip="Annulla ultima modifica (Ctrl/⌘+Z)" onClick={() => travel(-1)} /></div>
-          <div className={canRedo ? "" : "pointer-events-none opacity-40"}><Tool icon={<Redo2 />} label="Ripeti" tip="Ripeti modifica (Ctrl+Y / ⌘+⇧+Z)" onClick={() => travel(1)} /></div>
-        </Group>
-        <Group>
-          <Tool icon={<img src={promptIcon.url} alt="" className="h-6 w-6 rounded-full" />} label="Prompt" tip="LoMa Prompt: foto e prompt per AI esterne" active={promptOpen} onClick={() => setPromptOpen(true)} />
-          {nativeApp && <Tool icon={<Repeat className="text-primary" />} label="Aggiorna" tip="Aggiorna app all'ultima versione pubblicata" onClick={() => void updateApp()} />}
-          <Tool icon={<ClipboardPaste className="text-primary" />} label="Incolla" tip="Incolla da appunti (Cmd/Ctrl+V)" onClick={() => void pasteButton()} />
-          <Tool icon={<SquarePen className="text-primary" />} label="EDIT" tip="Invia la foto a LoMa EDIT" onClick={() => void sendToEdit()} />
-          {editAsk && <EditTargetDialog onClose={() => setEditAsk(false)} onPick={(m, remember) => { if (remember) localStorage.setItem("loma.edit.target", m); setEditAsk(false); void sendToEdit(m); }} />}
-          <Tool icon={<B.ChatGPTIcon />} label="ChatGPT" onClick={() => openAI("ChatGPT", "https://chatgpt.com/", "com.openai.chatgpt")} />
-          <Tool icon={<B.MetaAIIcon />} label="Meta AI" onClick={() => openAI("Meta AI", "https://www.meta.ai/", "com.facebook.stellar")} />
-          <Tool icon={<B.GeminiIcon />} label="Gemini" onClick={() => openAI("Gemini", "https://gemini.google.com/", "com.google.android.apps.bard")} />
-          <Tool icon={<B.FlowIcon />} label="Flow" onClick={() => openAI("Flow", "https://labs.google/fx/tools/flow", "com.google.android.apps.labs.flow")} />
-        </Group>
-        <Group>
-          {!touch && <>
-          <Tool icon={<B.TopazPhotoIcon />} label="Topaz" tip="Topaz Photo AI" onClick={() => topaz("Topaz Photo AI")} />
-          <Tool icon={<B.TopazGigapixelIcon />} label="Giga" tip="Topaz Gigapixel AI" onClick={() => topaz("Topaz Gigapixel AI")} />
-          <Tool icon={<B.PhotoshopIcon />} label="Ps" tip="Adobe Photoshop" onClick={() => topaz("Adobe Photoshop")} />
-          <Tool icon={<B.LightroomIcon />} label="Lr" tip="Adobe Lightroom" onClick={() => topaz("Adobe Lightroom")} />
-          <Tool icon={<B.LightroomClassicIcon />} label="Lrc" tip="Adobe Lightroom Classic" onClick={() => topaz("Adobe Lightroom Classic")} />
-          <Tool icon={<Settings />} label="App" tip="Percorsi programmi" onClick={() => setTopazOpen(true)} />
-          </>}
-          {touch && <Tool icon={<B.LightroomIcon />} label="Lr" tip="Apri in Lightroom mobile" onClick={() => openAI("Lightroom", "https://lightroom.adobe.com/", "com.adobe.lrmobile")} />}
-          <Tool icon={<Repeat />} label="Converti" tip="Converti immagini (singola o batch)" onClick={() => (img || session.length ? setConvOpen(true) : notify("Apri prima un'immagine"))} />
-          <Tool icon={<Printer />} label="Stampa" tip="Stampa fotografica" onClick={openPrint} />
-          <Tool icon={<Trash2 />} label="Cache" tip="Svuota cache e memoria" onClick={clearCache} />
-        </Group>
-        <Group last>
-          {touch ? (
-            <>
+        }
+        quick={<>
+          <Quick icon={<Save className="text-primary" />} label="Salva" onClick={save} />
+          <Quick icon={<Undo2 />} label="Annulla" tip="Annulla ultima modifica (Ctrl/⌘+Z)" disabled={!canUndo} onClick={() => travel(-1)} />
+          <Quick icon={<Redo2 />} label="Ripeti" tip="Ripeti modifica (Ctrl+Y / ⌘+⇧+Z)" disabled={!canRedo} onClick={() => travel(1)} />
+          {nativeApp && <Quick icon={<Repeat className="text-primary" />} label="Aggiorna" tip="Aggiorna app all'ultima versione pubblicata" onClick={() => void updateApp()} />}
+        </>}
+        tabs={[
+          { id: "file", label: "Archivio", content: <>
             <Tool icon={<Camera className="text-primary" />} label="Importa" tip="Importa da fotocamera USB o scheda SD: solo lucchettate, con stelle o tutte" onClick={() => { setCamTarget(catalogRef.current); setCamOpen(true); }} />
+            {!touch && <Tool icon={<HardDrive className="text-primary" />} label="Cartella" tip="Apri una cartella di foto" onClick={() => void openFolder()} />}
+            <Tool icon={<Images />} label="Apri" tip="Apri più file" onClick={() => void openMany()} />
+            <Tool icon={<RecentIcon className="text-primary" />} label="Recenti" tip="Riapri una sessione recente" active={recentOpen} onClick={() => setRecentOpen(true)} />
             <Tool icon={<BookOpen className="text-primary" />} label="Cataloghi" tip="Cataloghi: riapri una sessione di scatti o aggiungi altre foto" active={!!catalogId} onClick={() => setCatalogsOpen(true)} />
             <Tool icon={<Server className={ftpRunning ? "animate-pulse text-primary" : "text-primary"} />} label="FTP" tip="FTP: ricevi dalla fotocamera, importa e carica" onClick={() => setFtpOpen(true)} />
-            <Tool icon={<Cloud className="text-primary" />} label="Hub" tip="Cloud Hub" onClick={() => setCloudHub("upload")} />
-            <Tool icon={<B.DriveIcon />} label="Drive" onClick={() => openAI("Google Drive", "https://drive.google.com/", "com.google.android.apps.docs")} />
-            <Tool icon={<B.OneDriveIcon />} label="OneDrv" tip="OneDrive" onClick={() => openAI("OneDrive", "https://onedrive.live.com/", "com.microsoft.skydrive")} />
-            <Tool icon={<B.ICloudIcon />} label="iCloud" onClick={() => (img ? sharePhoto() : notify("Apri prima un'immagine da condividere."))} />
-            <Tool icon={<B.MailIcon />} label="Mail" onClick={() => mail()} />
-            <Tool wide icon={<Share2 className="text-primary" />} label="Condividi" tip="Apri la condivisione del sistema" onClick={() => (img ? sharePhoto() : notify("Apri prima un'immagine da condividere."))} />
-            </>
-          ) : (
-            <>
-            <Tool icon={<Camera className="text-primary" />} label="Importa" tip="Importa da fotocamera USB o scheda SD: solo lucchettate, con stelle o tutte" onClick={() => { setCamTarget(catalogRef.current); setCamOpen(true); }} />
-            <Tool icon={<BookOpen className="text-primary" />} label="Cataloghi" tip="Cataloghi: riapri una sessione di scatti o aggiungi altre foto" active={!!catalogId} onClick={() => setCatalogsOpen(true)} />
-            <Tool icon={<Server className={ftpRunning ? "animate-pulse text-primary" : "text-primary"} />} label="FTP" tip="FTP: ricevi dalla fotocamera, importa e carica" onClick={() => setFtpOpen(true)} />
-            <Tool icon={<Cloud className="text-primary" />} label="Hub" tip="Cloud Hub: carica / importa nelle cartelle Drive" onClick={() => setCloudHub("upload")} />
-            <Tool icon={<B.DriveIcon />} label="Drive" tip="Copia rapida nella cartella Drive del computer" onClick={() => uploadCloud("Google Drive", "https://drive.google.com/drive/my-drive")} />
-            <Tool icon={<B.OneDriveIcon />} label="OneDrv" tip="OneDrive" onClick={() => uploadCloud("OneDrive", "https://onedrive.live.com/")} />
-            <Tool icon={<B.ICloudIcon />} label="iCloud" onClick={() => uploadCloud("iCloud Drive", "https://www.icloud.com/iclouddrive/")} />
-            <Tool icon={<B.MailIcon />} label="Mail" onClick={() => mail()} />
-            <Tool icon={<B.WhatsAppIcon />} label="WApp" tip="WhatsApp" onClick={() => whatsapp()} />
-            <Tool icon={<B.AirDropIcon />} label="AirDrop" onClick={() => airdrop()} />
-            <Tool icon={<B.LocalSendIcon />} label="LSend" tip="LocalSend" onClick={() => topaz("LocalSend")} />
-            </>
-          )}
-        </Group>
-        </div></div>
-      </header>
+            <Tool icon={<Repeat />} label="Converti" tip="Converti immagini (singola o batch)" onClick={() => (img || session.length ? setConvOpen(true) : notify("Apri prima un'immagine"))} />
+            <Tool icon={<Printer />} label="Stampa" tip="Stampa fotografica" onClick={openPrint} />
+            <Tool icon={<Trash2 />} label="Cache" tip="Svuota cache e memoria" onClick={clearCache} />
+          </> },
+          { id: "view", label: "Visualizza", content: <>
+            <Tool icon={<GalleryHorizontal />} label="Strip" tip="Striscia delle miniature" active={stripOpen && view === "loupe"} onClick={() => {
+              if (view === "grid") { toggleStrip(true); openLoupe(); } else toggleStrip(!stripOpen);
+            }} />
+            <Tool icon={view === "grid" ? <Square /> : <LayoutGrid />} label={view === "grid" ? "Singola" : "Griglia"} active={view === "grid"} onClick={() => {
+              if (!session.length) return notify("Importa prima più foto.");
+              if (view === "grid") return openLoupe();
+              setView("grid");
+            }} />
+            <div className="no-drag flex shrink-0 flex-col items-center justify-center gap-1 border-x border-border px-2">
+              <div className="flex items-center gap-0.5">
+                <ZBtn onClick={() => setZoom(scale / 1.25)}><ZoomOut className="h-4 w-4" /></ZBtn>
+                <span className="w-11 text-center text-[11px] tabular-nums">{Math.round(scale * 100)}%</span>
+                <ZBtn onClick={() => setZoom(scale * 1.25)}><ZoomIn className="h-4 w-4" /></ZBtn>
+              </div>
+              <div className="flex items-center gap-1">
+                <ZBtn onClick={() => setZoom(1)}>1:1</ZBtn>
+                <ZBtn onClick={() => setZoom(2)}>1:2</ZBtn>
+                <ZBtn onClick={() => setZoom(3)}>1:3</ZBtn>
+                <ZBtn onClick={() => fit()}>Fit</ZBtn>
+              </div>
+            </div>
+            <Tool icon={<Columns2 />} label="A / B" tip="Confronta due foto" active={compare} onClick={toggleCompare} />
+            <Tool icon={<MousePointer2 />} label="Area" tip="Seleziona area" active={mode === "select"} onClick={() => setMode("select")} />
+            <Tool icon={<Hand />} label="Sposta" active={mode === "move"} onClick={() => setMode("move")} />
+          </> },
+          { id: "retouch", label: "Ritocco", content: <>
+            <Tool icon={<Layers className="text-primary" />} label="Livelli" tip="Compositore di foto, testo e forme" active={compositionOpen} onClick={() => setCompositionOpen(true)} />
+            <Tool icon={<Camera />} label="Cattura" tip="Screenshot a risoluzione nativa" onClick={screenshot} />
+            <Tool icon={<Eraser className="text-chart-3" />} label="Pulisci" tip="Rimuovi tutti i metadati" onClick={deepClean} />
+            <Tool icon={<ClipboardPaste className="text-primary" />} label="Incolla" tip="Incolla da appunti (Cmd/Ctrl+V)" onClick={() => void pasteButton()} />
+            <Tool icon={<SquarePen className="text-primary" />} label="EDIT" tip="Invia la foto a LoMa EDIT" onClick={() => void sendToEdit()} />
+          </> },
+          { id: "ai", label: "AI e App", content: <>
+            <Tool icon={<img src={promptIcon.url} alt="" className="h-6 w-6 rounded-full" />} label="Prompt" tip="LoMa Prompt: foto e prompt per AI esterne" active={promptOpen} onClick={() => setPromptOpen(true)} />
+            <Tool icon={<B.ChatGPTIcon />} label="ChatGPT" onClick={() => openAI("ChatGPT", "https://chatgpt.com/", "com.openai.chatgpt")} />
+            <Tool icon={<B.MetaAIIcon />} label="Meta AI" onClick={() => openAI("Meta AI", "https://www.meta.ai/", "com.facebook.stellar")} />
+            <Tool icon={<B.GeminiIcon />} label="Gemini" onClick={() => openAI("Gemini", "https://gemini.google.com/", "com.google.android.apps.bard")} />
+            <Tool icon={<B.FlowIcon />} label="Flow" onClick={() => openAI("Flow", "https://labs.google/fx/tools/flow", "com.google.android.apps.labs.flow")} />
+            {!touch && <>
+              <Tool icon={<B.TopazPhotoIcon />} label="Topaz" tip="Topaz Photo AI" onClick={() => topaz("Topaz Photo AI")} />
+              <Tool icon={<B.TopazGigapixelIcon />} label="Gigapixel" tip="Topaz Gigapixel AI" onClick={() => topaz("Topaz Gigapixel AI")} />
+              <Tool icon={<B.PhotoshopIcon />} label="Photoshop" tip="Adobe Photoshop" onClick={() => topaz("Adobe Photoshop")} />
+              <Tool icon={<B.LightroomIcon />} label="Lightroom" tip="Adobe Lightroom" onClick={() => topaz("Adobe Lightroom")} />
+              <Tool icon={<B.LightroomClassicIcon />} label="LR Classic" tip="Adobe Lightroom Classic" onClick={() => topaz("Adobe Lightroom Classic")} />
+              <Tool icon={<Settings />} label="Programmi" tip="Percorsi programmi" onClick={() => setTopazOpen(true)} />
+            </>}
+            {touch && <Tool icon={<B.LightroomIcon />} label="Lightroom" tip="Apri in Lightroom mobile" onClick={() => openAI("Lightroom", "https://lightroom.adobe.com/", "com.adobe.lrmobile")} />}
+          </> },
+          { id: "share", label: "Condividi", content: <>
+            <Tool icon={<Cloud className="text-primary" />} label="Cloud Hub" tip="Cloud Hub: carica / importa nelle cartelle Drive" onClick={() => setCloudHub("upload")} />
+            {touch ? (
+              <>
+                <Tool icon={<B.DriveIcon />} label="Drive" onClick={() => openAI("Google Drive", "https://drive.google.com/", "com.google.android.apps.docs")} />
+                <Tool icon={<B.OneDriveIcon />} label="OneDrive" onClick={() => openAI("OneDrive", "https://onedrive.live.com/", "com.microsoft.skydrive")} />
+                <Tool icon={<B.ICloudIcon />} label="iCloud" onClick={() => (img ? sharePhoto() : notify("Apri prima un'immagine da condividere."))} />
+                <Tool icon={<B.MailIcon />} label="Mail" onClick={() => mail()} />
+                <Tool icon={<Share2 className="text-primary" />} label="Condividi" tip="Apri la condivisione del sistema" onClick={() => (img ? sharePhoto() : notify("Apri prima un'immagine da condividere."))} />
+              </>
+            ) : (
+              <>
+                <Tool icon={<B.DriveIcon />} label="Drive" tip="Copia rapida nella cartella Drive del computer" onClick={() => uploadCloud("Google Drive", "https://drive.google.com/drive/my-drive")} />
+                <Tool icon={<B.OneDriveIcon />} label="OneDrive" onClick={() => uploadCloud("OneDrive", "https://onedrive.live.com/")} />
+                <Tool icon={<B.ICloudIcon />} label="iCloud" onClick={() => uploadCloud("iCloud Drive", "https://www.icloud.com/iclouddrive/")} />
+                <Tool icon={<B.MailIcon />} label="Mail" onClick={() => mail()} />
+                <Tool icon={<B.WhatsAppIcon />} label="WhatsApp" onClick={() => whatsapp()} />
+                <Tool icon={<B.AirDropIcon />} label="AirDrop" onClick={() => airdrop()} />
+                <Tool icon={<B.LocalSendIcon />} label="LocalSend" onClick={() => topaz("LocalSend")} />
+              </>
+            )}
+          </> },
+        ]}
+      />
+      {editAsk && <EditTargetDialog onClose={() => setEditAsk(false)} onPick={(m, remember) => { if (remember) localStorage.setItem("loma.edit.target", m); setEditAsk(false); void sendToEdit(m); }} />}
+      {recentOpen && <RecentDialog items={recent} onOpen={(r) => void openRecent(r)} onForget={(r) => setRecent(forgetSession(r.id))} onClose={() => setRecentOpen(false)} />}
+      <input id="loma-restore" aria-hidden type="file" multiple hidden onChange={(e) => { restored(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
 
       {compare && <div className="flex shrink-0 items-center justify-between border-b border-border px-3 py-1"><span className="text-xs text-muted-foreground">Confronto A / B</span><Button variant="ghost" size="sm" onClick={closeAll}><X />Chiudi confronto</Button></div>}
       <div className="flex min-h-0 flex-1 gap-3 p-3">
-        {toolsOpen && (
-          <DevelopPanel
-            adjust={adjust} setAdjust={setAdjust} hist={hist} hasImage={!!img}
-            onAutoWb={autoWb} onAutoExposure={autoExposure}
-            cropping={cropping} aspect={aspect} sheet={phone}
-            cropSettings={cropSettings} onCropSettings={changeCropSettings}
-            onAspect={r => { setCropSettings({ ...emptyCropSettings }); aspectSel(r); }} onStartCrop={startCrop} onApplyCrop={applyCrop} onCancelCrop={cancelCrop} onResetCrop={() => { setCrop(null); setSel(null); setCropping(false); setCropSettings({ ...emptyCropSettings }); setAspect(null); }}
-            onResetAll={() => { setAdjust(defaultAdjust); setCrop(null); setSel(null); setCropping(false); setCropSettings({ ...emptyCropSettings }); setAspect(null); }}
-            onClose={() => { setToolsOpen(false); setBrush((b) => ({ ...b, on: false })); }}
-            getFull={img ? fullDeveloped : undefined}
-            brush={brush} setBrush={setBrush} onClearMask={clearMask}
-          />
+        {phone && toolsOpen && (
+          <DevelopPanel {...developProps} sheet />
         )}
         {/* Canvas */}
         <div className="flex min-h-0 min-w-0 flex-1 gap-2">
@@ -2060,76 +2265,18 @@ export function LomaViewer() {
         {compare && active === "A" && comparePane("B", <ComparePane slot={other?.img ? { url: other.snap ?? other.img.url, w: other.img.w, h: other.img.h, name: other.img.file.name } : null} label="B" onActivate={swapActive} view={other?.img ? { scale: other.scale, off: other.off } : null} onView={paneView} />)}
         </div>
 
-        {/* Side panel */}
+        {/* Right column: information (collapsible) and the develop tools, always at hand */}
+        {!phone && <DevelopPanel {...developProps} info={{ summary: infoSummary, content: infoSections }} />}
         {phone && infoOpen && <div className="fixed inset-0 z-40 bg-background/50" onClick={() => setInfoOpen(false)} />}
-        <aside className={phone ? (infoOpen ? "fixed inset-x-2 bottom-16 z-50 max-h-[70vh] overflow-y-auto rounded-xl border border-border bg-card shadow-2xl" : "hidden") : "hidden w-80 shrink-0 overflow-y-auto rounded-lg border border-border bg-card md:block"}>
-          {phone && <div className="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-card px-3 py-2 text-sm font-medium">Informazioni<button aria-label="Chiudi informazioni" onClick={() => setInfoOpen(false)} className="p-1"><X className="h-4 w-4" /></button></div>}
-          <Section icon={<Info className="h-5 w-5" />} title="Informazioni immagine" chevron>
-            <div className="flex gap-3">
-              <div className="flex h-20 w-32 shrink-0 items-center justify-center overflow-hidden rounded-md bg-muted">
-                {img ? <img src={img.url} alt="" className="h-full w-full object-cover" /> : <Images className="h-8 w-8 text-muted-foreground" />}
-              </div>
-              <div className="min-w-0 text-sm">
-                <div className="truncate font-medium">{img?.file.name ?? "Nessuna immagine"}</div>
-                <div className="text-muted-foreground">{img ? `${img.w} × ${img.h}` : "-"}</div>
-                <div className="text-muted-foreground">{img ? formatBytes(img.file.size) : "-"}</div>
-                <div className="text-muted-foreground">{img ? (m.Model ?? "Nessun dato EXIF") : "-"}</div>
-              </div>
-            </div>
-          </Section>
-          <Section icon={<Camera className="h-5 w-5" />} title="Dati di scatto (EXIF)">
-            <Rows rows={[
-              ["Fotocamera", [m.Make, m.Model].filter(Boolean).join(" ")],
-              ["Obiettivo", m.LensModel ?? m.Lens],
-              ["Lunghezza focale", m.FocalLength && `${m.FocalLength} mm`],
-              ["Tempo di esposizione", exposure(m.ExposureTime)],
-              ["Diaframma", m.FNumber && `f/${m.FNumber}`],
-              ["ISO", m.ISO ?? m.ISOSpeedRatings],
-              ["Compensazione exp.", m.ExposureCompensation != null && `${m.ExposureCompensation} EV`],
-              ["Modalità di scatto", m.ExposureProgram],
-              ["Modalità misurazione", m.MeteringMode],
-              ["Bilanciamento bianco", m.WhiteBalance],
-              ["Flash", m.Flash],
-            ]} />
-          </Section>
-          <Section icon={<MapPin className="h-5 w-5" />} title="Posizione (GPS)">
-            <Rows rows={[
-              ["Latitudine", lat?.toFixed(6)],
-              ["Longitudine", lon?.toFixed(6)],
-              ["Località", m.City ?? m.Location ?? m.Sublocation],
-            ]} />
-            <div className="mt-2 overflow-hidden rounded-md bg-muted">
-              {lat != null && lon != null ? (
-                <a href={`https://www.openstreetmap.org/?mlat=${lat}&mlon=${lon}#map=15/${lat}/${lon}`} target="_blank" rel="noreferrer">
-                  <iframe
-                    title="Mappa"
-                    className="pointer-events-none h-36 w-full"
-                    src={`https://www.openstreetmap.org/export/embed.html?bbox=${lon - 0.01},${lat - 0.006},${lon + 0.01},${lat + 0.006}&marker=${lat},${lon}`}
-                  />
-                </a>
-              ) : (
-                <div className="flex h-20 flex-col items-center justify-center text-sm text-muted-foreground">
-                  <MapPin className="h-5 w-5 text-primary" /> Nessuna posizione disponibile
-                </div>
-              )}
-            </div>
-          </Section>
-          <ProvenancePanel file={img?.file ?? null} meta={img?.meta ?? EMPTY_META} />
-          <Section icon={<FileText className="h-5 w-5" />} title="Dettagli file">
-            <Rows rows={[
-              ["Nome file", img?.file.name],
-              ["Formato", img && (img.file.type || img.file.name.split(".").pop()?.toUpperCase())],
-              ["Dimensione", img && formatBytes(img.file.size)],
-              ["Risoluzione", img && `${img.w} × ${img.h}`],
-              ["Spazio colore", m.ColorSpace ?? m.ColorSpaceData],
-              ["Profilo colore", m.ProfileDescription ?? m.ICCProfileName],
-              ["Data e ora", (m.DateTimeOriginal ?? m.CreateDate ?? (img && new Date(img.file.lastModified)))?.toLocaleString?.("it-IT")],
-            ]} />
-          </Section>
-        </aside>
+        {phone && infoOpen && (
+          <aside className="fixed inset-x-2 bottom-16 z-50 max-h-[70vh] overflow-y-auto rounded-xl border border-border bg-card shadow-2xl">
+            <div className="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-card px-3 py-2 text-sm font-medium">Informazioni<button aria-label="Chiudi informazioni" onClick={() => setInfoOpen(false)} className="p-1"><X className="h-4 w-4" /></button></div>
+            {infoSections}
+          </aside>
+        )}
       </div>
 
-      {!compare && session.length > 0 && stripOpen && !(mob && view === "grid") && (
+      {!compare && session.length > 0 && stripOpen && view === "loupe" && (
         <Filmstrip
           items={visible} total={session.length} current={curId} filter={filter} setFilter={setFilter}
           onSelect={selectItem} onSendBatch={sendBatch} hideLock={mob}
@@ -2143,9 +2290,9 @@ export function LomaViewer() {
             [view === "grid" ? <Square key="g" className="h-5 w-5" /> : <LayoutGrid key="g" className="h-5 w-5" />, view === "grid" ? "Singola" : "Griglia", () => {
               if (!session.length) return notify("Importa prima più foto.");
               if (view === "grid") return openLoupe();
-              setStripOpen(false); setView("grid");
+              setView("grid");
             }, view === "grid"],
-            [<SlidersHorizontal key="s" className="h-5 w-5" />, "Regola", () => setToolsOpen((o) => !o), toolsOpen],
+            [<SlidersHorizontal key="s" className="h-5 w-5" />, "Regola", () => { setBrush((b) => ({ ...b, on: false })); setToolsOpen((o) => !o); }, toolsOpen],
             [<Eraser key="e" className="h-5 w-5" />, "Pulisci", deepClean, false],
             [<Share2 key="c" className="h-5 w-5" />, "Condividi", () => (img ? sharePhoto() : notify("Apri prima un'immagine da condividere.")), false],
             [<MoreHorizontal key="m" className="h-5 w-5" />, "Altro", () => setMoreOpen((o) => !o), moreOpen],
@@ -2229,23 +2376,6 @@ export function LomaViewer() {
         </div>
       )}
     </div>
-  );
-}
-
-function Group({ children, last }: { children: ReactNode; last?: boolean }) {
-  return <div className={`flex flex-[1_1_auto] items-stretch justify-between gap-px pr-1 ${last ? "" : "mr-0.5 border-r border-border"}`}>{children}</div>;
-}
-
-function Tool({ icon, label, onClick, active, tip, wide }: { icon: ReactNode; label: string; onClick: () => void; active?: boolean; tip?: string; wide?: boolean }) {
-  return (
-    <button
-      onClick={onClick}
-      title={tip ?? label}
-      className={`no-drag flex min-w-[34px] ${wide ? "max-w-[96px]" : "max-w-[64px]"} flex-1 flex-col items-center justify-start gap-0.5 rounded px-0.5 py-0.5 text-[clamp(8px,0.62vw,10.5px)] leading-tight hover:bg-accent ${active ? "bg-accent text-primary" : ""}`}
-    >
-      <span className="flex h-6 items-center justify-center text-sm [&_svg]:h-[clamp(16px,1.25vw,22px)] [&_svg]:w-[clamp(16px,1.25vw,22px)]">{icon}</span>
-      <span className="w-full truncate text-center">{label}</span>
-    </button>
   );
 }
 

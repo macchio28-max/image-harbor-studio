@@ -32,3 +32,5 @@
 - [ ] Verify «Aggiorna» and the automatic update on the installed APK after the next publish — requires the tablet.
 - [x] Stars/lock/flag remembered per photo across folders, disks and cards; XMP sidecar export (next to originals on desktop, chosen folder or ZIP in browsers) and sidecar reading; verified with 125 tests and a reload + reopen + export flow in the browser.
 - [ ] Verify XMP writing next to the originals on the Mac DMG and the ZIP in Download/LoMa on the APK (Java change not compiled here) — requires new DMG/APK and the devices.
+- [x] Word-style toolbar tabs, Strip as default view, Lightroom-style develop sections in the right column under collapsible info, recent sessions and desktop File/Modifica menu; verified with 129 tests, browser run (open folder, reload, reopen, phone sheets) and the desktop shell under a virtual display.
+- [ ] Verify the new layout on Lorenzo's tablet and computer after publishing; the File menu and one-click reopening in the Mac/Windows app need a new installer.

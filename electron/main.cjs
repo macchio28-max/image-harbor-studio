@@ -1,7 +1,7 @@
 // LoMa VIEWER desktop shell (Electron).
 // Loads the app from LOMA_URL (e.g. http://localhost:8080 during development) or the published
 // URL (cached offline by its service worker) and exposes native IPC for dialogs and external programs.
-const { app, BrowserWindow, ipcMain, dialog, shell, session, clipboard, nativeImage, ShareMenu } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, shell, session, clipboard, nativeImage, ShareMenu, Menu } = require("electron");
 const { spawn } = require("child_process");
 const fs = require("fs");
 const os = require("os");
@@ -304,6 +304,7 @@ app.whenReady().then(() => {
     session.defaultSession.setUserAgent(ua);
     app.userAgentFallback = ua;
   } catch {}
+  buildMenu([]);
   createWindow();
 });
 app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
@@ -437,3 +438,83 @@ ipcMain.handle("loma:ftpTest", (_e, p) => ftp.test(p));
 ipcMain.handle("loma:ftpList", (_e, p) => ftp.list(p));
 ipcMain.handle("loma:ftpDownload", (_e, p, name) => ftp.download(p, name));
 ipcMain.handle("loma:ftpUpload", (_e, p, name, bytes) => ftp.upload(p, name, bytes));
+
+// ---- Application menu (File / Modifica / Visualizza). Commands run in the page as a user click,
+// so it may open file windows: see window.__lomaMenu in LomaViewer.tsx.
+function menuCommand(cmd, arg) {
+  if (!mainWin) return;
+  mainWin.webContents.executeJavaScript(`window.__lomaMenu && window.__lomaMenu(${JSON.stringify(cmd)}, ${JSON.stringify(arg || "")})`, true).catch(() => {});
+}
+function buildMenu(recent) {
+  const mac = process.platform === "darwin";
+  const item = (label, cmd, accelerator) => ({ label, accelerator, click: () => menuCommand(cmd) });
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    ...(mac ? [{ role: "appMenu" }] : []),
+    { label: "File", submenu: [
+      item("Apri foto…", "openFiles", "CmdOrCtrl+O"),
+      item("Apri cartella…", "openFolder", "CmdOrCtrl+Shift+O"),
+      { label: "Apri recente", submenu: recent.length
+        ? recent.map((r) => ({ label: String(r.name), click: () => menuCommand("recent", String(r.id)) }))
+        : [{ label: "Nessuna sessione recente", enabled: false }] },
+      { type: "separator" },
+      item("Importa da fotocamera o scheda…", "import", "CmdOrCtrl+I"),
+      item("Cataloghi…", "catalogs", "CmdOrCtrl+K"),
+      { type: "separator" },
+      item("Salva", "save", "CmdOrCtrl+S"),
+      item("Esporta XMP", "exportXmp"),
+      item("Chiudi sessione", "close"),
+      ...(mac ? [] : [{ type: "separator" }, { role: "quit", label: "Esci" }]),
+    ] },
+    { label: "Modifica", submenu: [
+      item("Annulla", "undo", "CmdOrCtrl+Z"),
+      item("Ripeti", "redo", mac ? "Cmd+Shift+Z" : "Ctrl+Y"),
+      { type: "separator" },
+      { role: "cut", label: "Taglia" },
+      { role: "copy", label: "Copia" },
+      { role: "paste", label: "Incolla" },
+      { role: "selectAll", label: "Seleziona tutto" },
+    ] },
+    { label: "Visualizza", submenu: [
+      item("Striscia miniature", "strip"),
+      item("Griglia / Foto singola", "grid"),
+      { type: "separator" },
+      { role: "togglefullscreen", label: "Schermo intero" },
+      { role: "reload", label: "Ricarica" },
+    ] },
+    { role: "windowMenu", label: "Finestra" },
+  ]));
+}
+ipcMain.handle("loma:menuRecent", (_e, list) => { buildMenu(Array.isArray(list) ? list.slice(0, 10) : []); return true; });
+
+// ---- Recent sessions: hands the saved folder / photos back to the page as ordinary chosen files,
+// read from disk only when shown (a card of RAW files never goes into memory).
+const RESTORE_RE = /\.(dng|cr2|cr3|nef|arw|rw2|orf|raf|pef|srw|tiff?|psd|psb|heic|heif|jpe?g|png|webp|avif|gif|bmp|xmp)$/i;
+function walkPhotos(dir, out = []) {
+  for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (d.name.startsWith(".")) continue;
+    const p = path.join(dir, d.name);
+    if (d.isDirectory()) walkPhotos(p, out);
+    else if (RESTORE_RE.test(d.name)) out.push(p);
+  }
+  return out;
+}
+ipcMain.handle("loma:restore", async (e, req) => {
+  let files = [];
+  try {
+    files = req && req.dir ? walkPhotos(String(req.dir))
+      : (Array.isArray(req && req.paths) ? req.paths : []).filter((p) => typeof p === "string" && RESTORE_RE.test(p) && fs.existsSync(p));
+  } catch { return { ok: false, error: "missing" }; }
+  if (!files.length) return { ok: false, error: "empty" };
+  const dbg = e.sender.debugger;
+  const attached = dbg.isAttached();
+  try {
+    if (!attached) dbg.attach("1.3");
+    const { result } = await dbg.sendCommand("Runtime.evaluate", { expression: "document.getElementById('loma-restore')" });
+    await dbg.sendCommand("DOM.setFileInputFiles", { files, objectId: result.objectId });
+    return { ok: true, count: files.length };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err) };
+  } finally {
+    if (!attached) try { dbg.detach(); } catch {}
+  }
+});

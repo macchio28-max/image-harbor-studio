@@ -42,6 +42,8 @@ contextBridge.exposeInMainWorld("lomaDesktop", {
   readSidecar: (p) => ipcRenderer.invoke("loma:readSidecar", p),
   writeSidecar: (p, text) => ipcRenderer.invoke("loma:writeSidecar", p, text),
   showInFolder: (p) => ipcRenderer.invoke("loma:showInFolder", p),
+  setMenuRecent: (list) => ipcRenderer.invoke("loma:menuRecent", list),
+  restore: (req) => ipcRenderer.invoke("loma:restore", req),
   ftp: {
     ips: () => ipcRenderer.invoke("loma:ftpIPs"),
     defaultDir: () => ipcRenderer.invoke("loma:ftpDefaultDir"),
